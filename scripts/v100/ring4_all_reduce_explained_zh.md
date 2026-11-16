@@ -93,13 +93,15 @@ FP32 也增加了第二轮的通信量：第一轮发送 `S` 字节的 FP16 输�
 
 CUDA 实现见 [ring4_all_reduce.cuh](../../python/sglang/kernels/jit/csrc/distributed/ring4_all_reduce.cuh)，Python 调用入口见 [kernel wrapper](../../python/sglang/kernels/ops/communication/ring4_all_reduce.py)。
 
-服务中的配置固定为：
+服务中的默认配置为：
 
 ```text
 4 个 CTA × 每 CTA 128 个线程 = 512 个线程
 ```
 
 每个线程一次处理 8 个 FP16，即 16 字节。第二轮对应的 8 个 FP32 为 32 字节，拆成两次 16 字节访问。
+
+`SGLANG_RING4_NUM_BLOCKS` 可以在启动前调整 CTA 数，默认 4，范围 1–16。同一 communicator 的 CTA 数跨消息大小和 graph 保持固定。可先比较 1、2、4 个 CTA：减少 CTA 会减少标志发布和等待，但也会降低数据处理的并行度，需要实测取舍。
 
 一个 CTA 的逻辑执行顺序如下：
 
@@ -112,7 +114,7 @@ epoch = sequence & 1
 3. 等待自己的第一轮 inbox ready
 
 4. 读取邻居输入，计算 FP32 部分和
-5. 将部分和保存到本地 scratch
+5. 将部分和保存在寄存器或本地 scratch
 6. 同时将部分和写入第二轮邻居的 inbox
 7. 发布第二轮 ready 标志
 8. 等待自己的第二轮 inbox ready
@@ -121,9 +123,13 @@ epoch = sequence & 1
 10. 更新本 CTA 的 counter
 ```
 
-4 个 CTA 处理不同的向量片段，每个 CTA 只等待邻居上对应 CTA 的数据，不需要在 kernel 内执行全 GPU barrier。
+各 CTA 处理不同的向量片段，每个 CTA 只等待邻居上对应 CTA 的数据，不需要在 kernel 内执行全 GPU barrier。
 
 CTA 数和线程数跨消息大小保持固定，确保每段 inbox 始终由相同的 CTA 负责，使用相同的标志和计数器。
+
+后续优化增加了寄存器缓存：默认 4 个 CTA 时，8 KiB 以内每线程最多缓存一个 16 字节输入向量及其 FP32 部分和；8–32 KiB 时最多缓存四个向量；更大的消息继续走 scratch 循环。这样，小消息减少了一次输入重读和 FP32 scratch 的写入、读出，每卡每次调用减少 `5S` 字节逻辑本地内存访问，但 NVLink 有效载荷仍为 `3S`。SM70 编译结果分别使用 31、56 个寄存器/线程，无 spill。`SGLANG_RING4_USE_REGISTER_CACHE=0` 可关闭这项优化。
+
+所有分支共享同一份 workspace、sequence 和固定的 CTA 分片，因此不同大小的 graph 可以在寄存器路径和 scratch 路径之间切换。寄存器缓存没有额外减少工作区分配量。
 
 **两轮通信不等于两次 kernel launch。** 这个实现只有一次 launch。标准 NCCL Ring 同样可以在一个 kernel 内执行多轮通信，因此优化目标是减少跨卡依赖阶段，而不是将六次 launch 合并成一次。[NCCL Ring 源码](https://github.com/NVIDIA/nccl/blob/master/src/device/all_reduce.h)
 
@@ -229,12 +235,10 @@ const uint32_t sequence = *local.counter() + 1u;
 
 payload 和 ready 标志位于不同地址，必须保证接收方不会“先看到 ready，再读到尚未准备好的数据”。
 
-发送方的顺序为：
+开启默认的 `SGLANG_RING4_OPT_SYNC=1` 时，发送方的顺序为：
 
 ```text
 各线程写 payload
-    ↓
-各写线程执行 fence.acq_rel.sys
     ↓
 CTA 内 __syncthreads()
     ↓
@@ -244,14 +248,18 @@ CTA 内 __syncthreads()
 接收方的顺序为：
 
 ```text
-线程 0 用 ld.acquire.sys 轮询 sequence
+线程 0 用 ld.relaxed.sys 轮询 sequence
+    ↓
+观察到目标 sequence 后，用 ld.acquire.sys 确认
     ↓
 CTA 内 __syncthreads()
     ↓
 各线程读取 payload
 ```
 
-各写线程参与 fence 和 CTA 同步，是为了让线程 0 的通知覆盖整个 CTA 的写入。接收端再将线程 0 的 acquire 传递给所有 payload 读取线程。`.sys` 的作用范围包含其他 GPU。[PTX 内存一致性说明](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#memory-consistency-model)
+CTA barrier 把所有生产线程的写入传递到线程 0；线程 0 再用系统作用域的 release 发布 ready。顺序为 `各线程写入 → CTA barrier → 线程 0 release → 接收方 acquire → CTA barrier → 各线程读取`，通过 PTX causality 的传递性建立可见性。因此可以去掉发布前所有线程额外执行的 fence。接收端先 relaxed 轮询，再 acquire，避免在 SM70 上每次失败轮询都触发 L1 invalidate。[PTX release/acquire 与传递性说明](https://docs.nvidia.com/cuda/archive/12.8.1/parallel-thread-execution/index.html#release-and-acquire-patterns)
+
+设置 `SGLANG_RING4_OPT_SYNC=0` 可恢复之前的同步方式：每个写线程执行 `fence.acq_rel.sys`，CTA barrier 后线程 0 发布 release；接收方在循环中直接执行 acquire。将它与寄存器缓存同时关闭，即可与此次优化前的路径做 A/B 对比。
 
 **V100 指令兼容性修正：**初版调用的独立指令 `fence.release.sys` 要求 SM90+，不能用于 SM70 的 V100。CUDA 12.8 的 ptxas 接受这段代码，却生成了 NVIDIA `nvdisasm` 无法反汇编的两条指令，对应两轮发布点；实机首次 eager 执行报告 `illegal instruction`。共享 helper 已改为 SM70+ 支持的 `fence.acq_rel.sys`，以更强的 acquire-release 语义满足这里的 release 需求。`st.release.sys` 和 `ld.acquire.sys` 属于不同指令，在 SM70 上支持，保留原样。[PTX fence 架构要求](https://docs.nvidia.com/cuda/archive/12.8.1/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-membar)
 
@@ -370,7 +378,7 @@ Ring4：    2α +   3S / B + 其他开销
 - 随机输入与 FP32 NCCL 参考结果比较。
 - 超出大小上限、错误 dtype、地址不对齐的回退资格检查。
 
-CPU 模型验证消息流程，不能替代 GPU 内存可见性和实际驱动行为的验证。目前没有 V100 数值或性能实测结论。
+CPU 模型验证消息流程，不能替代 GPU 内存可见性和实际驱动行为的验证。用户后续提供的 V100 模型 profile 见第 14 节；此次新增优化的 GPU 数值测试和性能测量仍未执行。
 
 kernel 中的 `ring4_wait()` 没有设备端超时；测试脚本提供的阶段超时属于宿主侧诊断机制。各 rank 的调用顺序、shape 和配置仍必须一致。
 
@@ -421,12 +429,19 @@ export SGLANG_ENABLE_RING4_ALL_REDUCE=1
 | `SGLANG_ENABLE_RING4_ALL_REDUCE` | `0` | 启用四 rank 组的 Ring4 后端 |
 | `SGLANG_RING4_ORDER` | `0,1,2,3` | group rank 的环顺序，不是物理 GPU 编号 |
 | `SGLANG_RING4_MAX_BYTES` | `131072` | 输入上限；须为 16 字节正整数倍，最大 16 MiB |
+| `SGLANG_RING4_NUM_BLOCKS` | `4` | 固定 CTA 数，范围 1–16，同一 communicator 内不随形状改变 |
+| `SGLANG_RING4_USE_REGISTER_CACHE` | `1` | 小消息缓存输入和 FP32 部分和 |
+| `SGLANG_RING4_OPT_SYNC` | `1` | 精简发布 fence，先 relaxed 轮询再 acquire |
 
 更多快速使用说明见 [ring4_all_reduce.md](ring4_all_reduce.md)。
 
 ## 14. 如何判断对原问题是否有效
 
 原问题中，模型 profile 的 AllReduce 平均约为 39.3 μs，而 NVLink/CUDA Graph 下的 NCCL 微基准在 10 μs 以内。比较前应统一消息大小、配置和计时口径。
+
+用户后续提供的模型 profile 中，2140 次 Ring4 累计 63.16 ms，平均约 29.51 μs；原 NCCL 累计 84.19 ms，平均约 39.34 μs，累计归约时间减少约 25%。GPU kernel time 总和从 462.2 ms 降到 425.5 ms，减少约 7.9%，但这个累计时间指标不能直接换算成单流 tok/s。此次寄存器缓存和同步优化尚无实机数据。
+
+CUDA 12.8 已验证 1/2/4/8/16 CTA、0/1/4 register tiles、两种同步模式在 SM70/80/90 上编译和反汇编通过（共 90 个变体），无 stack、spill、trap 或非法指令。GPU 测试已增加分支边界、不同 rank 延迟到达、不同 graph 切换，仍需在目标机器上执行。
 
 如果模型中多出的时间主要来自 rank 到达偏差，换成 Ring4 后，这段等待仍会出现在 `ring4_wait()` 中。
 

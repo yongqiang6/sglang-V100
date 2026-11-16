@@ -321,8 +321,14 @@ def test_custom_all_reduce_eager_plan_follows_config() -> None:
     torch.testing.assert_close(out_ref, _eager_all_reduce(comm, inp), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "num_blocks,use_register_cache,optimize_sync",
+    [(4, False, False), (4, False, True), (4, True, True), (1, True, True)],
+)
 @torch.inference_mode()
-def test_ring4_neighbor_only_graph_switching() -> None:
+def test_ring4_neighbor_only_graph_switching(
+    num_blocks: int, use_register_cache: bool, optimize_sync: bool
+) -> None:
     """Graph changes, odd collective counts and zero/non-finite data reuse inboxes."""
     if int(os.environ.get("WORLD_SIZE", "0")) != 4:
         pytest.skip("Ring4 is defined only for four ranks")
@@ -336,13 +342,29 @@ def test_ring4_neighbor_only_graph_switching() -> None:
     with (
         envs.SGLANG_RING4_ORDER.override("0,1,2,3"),
         envs.SGLANG_RING4_MAX_BYTES.override(128 * 1024),
+        envs.SGLANG_RING4_NUM_BLOCKS.override(num_blocks),
+        envs.SGLANG_RING4_USE_REGISTER_CACHE.override(use_register_cache),
+        envs.SGLANG_RING4_OPT_SYNC.override(optimize_sync),
     ):
         comm = Ring4AllReduce(group, device)
     if comm.disabled:
         pytest.skip("Ring4 requires a local NVLink cycle")
     captures = []
     try:
-        for nbytes, calls in [(16, 1), (5120, 3), (20480, 2), (81920, 5), (131072, 1)]:
+        tile_bytes = num_blocks * 128 * 16
+        shapes = [
+            (16, 1),
+            (tile_bytes - 16, 1),
+            (tile_bytes, 3),
+            (tile_bytes + 16, 2),
+            (4 * tile_bytes, 3),
+            (4 * tile_bytes + 16, 1),
+            (5120, 3),
+            (20480, 2),
+            (81920, 5),
+            (131072, 1),
+        ]
+        for nbytes, calls in shapes:
             inp = torch.full(
                 (nbytes // 2,), comm.rank + 1, dtype=torch.float16, device=device
             )
@@ -355,6 +377,9 @@ def test_ring4_neighbor_only_graph_switching() -> None:
             )
             graph = torch.cuda.CUDAGraph()
             with comm.capture(), torch.cuda.graph(graph):
+                # Rotate the slow rank between graph shapes; peers can enter
+                # the same collective at different times during replay.
+                torch.cuda._sleep(20000 * ((comm.rank + len(captures)) % 4))
                 outputs = [comm.custom_all_reduce(inp) for _ in range(calls)]
             captures.append((graph, inp, outputs))
 
@@ -370,7 +395,7 @@ def test_ring4_neighbor_only_graph_switching() -> None:
         for value, expected in patterns:
             # Switch backward and forward between different allocation/shape
             # graphs without resetting counters. Odd calls change epoch parity.
-            for index in (4, 0, 3, 1, 2, 0, 4):
+            for index in [*reversed(range(len(captures))), 0, len(captures) - 1, 1]:
                 graph, inp, outputs = captures[index]
                 inp.fill_(value)
                 graph.replay()

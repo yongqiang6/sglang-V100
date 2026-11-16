@@ -49,10 +49,12 @@ class Ring4AllReduce:
         self.device = torch.device(device)
         self.world_size = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
-        self.num_blocks = 4
         if self.world_size != 4:
             return
         assert dist.get_backend(group) != dist.Backend.NCCL
+        self.num_blocks = envs.SGLANG_RING4_NUM_BLOCKS.get()
+        self.use_register_cache = envs.SGLANG_RING4_USE_REGISTER_CACHE.get()
+        self.optimize_sync = envs.SGLANG_RING4_OPT_SYNC.get()
         self.order = tuple(int(rank) for rank in envs.SGLANG_RING4_ORDER.get())
         self.first_peer, self.second_peer = ring4_partners(self.rank, self.order)
         self.max_size = envs.SGLANG_RING4_MAX_BYTES.get()
@@ -62,7 +64,13 @@ class Ring4AllReduce:
 
         # Agree before allocating or launching: different capacities/geometry or
         # rank order would otherwise make peers poll incompatible inboxes.
-        config = (self.order, self.max_size, self.num_blocks)
+        config = (
+            self.order,
+            self.max_size,
+            self.num_blocks,
+            self.use_register_cache,
+            self.optimize_sync,
+        )
         configs = [None] * self.world_size
         dist.all_gather_object(configs, config, group=group)
         if any(other != config for other in configs):
@@ -79,7 +87,8 @@ class Ring4AllReduce:
         # compilation is needed by capture() or by the first graph replay.
         error = None
         try:
-            get_ring4_all_reduce_module(self.num_blocks)
+            for tiles in (0, 1, 4) if self.use_register_cache else (0,):
+                get_ring4_all_reduce_module(self.num_blocks, tiles, self.optimize_sync)
         except Exception as exc:
             error = repr(exc)
         errors = [None] * self.world_size
@@ -91,13 +100,17 @@ class Ring4AllReduce:
         self.original_disabled = False
         logger.info(
             "Ring4 enabled: rank=%d cycle=%s partners=(%d,%d) max_bytes=%d "
-            "workspace=%d bytes; FP16 input, FP32 pair sums, neighbor IPC only",
+            "workspace=%d bytes blocks=%d register_cache=%s optimize_sync=%s; "
+            "FP16 input, FP32 pair sums, neighbor IPC only",
             self.rank,
             self.order,
             self.first_peer,
             self.second_peer,
             self.max_size,
             workspace_size,
+            self.num_blocks,
+            self.use_register_cache,
+            self.optimize_sync,
         )
 
     def _has_neighbor_links(self) -> bool:
@@ -195,6 +208,8 @@ class Ring4AllReduce:
             self.second_peer_ptr,
             self.max_size,
             self.num_blocks,
+            self.use_register_cache,
+            self.optimize_sync,
         )
 
     @contextmanager

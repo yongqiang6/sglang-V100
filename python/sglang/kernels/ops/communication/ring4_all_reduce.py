@@ -12,15 +12,37 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 
 @cache_once
-def get_ring4_all_reduce_module(num_blocks: int = 4):
+def get_ring4_all_reduce_module(
+    num_blocks: int = 4, register_tiles: int = 0, optimize_sync: bool = True
+):
     if not 1 <= num_blocks <= 16:
         raise ValueError("Ring4 needs between one and sixteen blocks")
+    if register_tiles not in (0, 1, 4):
+        raise ValueError("Ring4 register tiles must be zero, one or four")
     return load_jit(
         "ring4_all_reduce",
         str(num_blocks),
+        str(register_tiles),
+        str(int(optimize_sync)),
         cuda_files=["distributed/ring4_all_reduce.cuh"],
-        cuda_wrappers=[("all_reduce", f"Ring4AllReduceKernel<{num_blocks}>::run")],
+        cuda_wrappers=[
+            (
+                "all_reduce",
+                f"Ring4AllReduceKernel<{num_blocks}, {register_tiles}, "
+                f"{str(optimize_sync).lower()}>::run",
+            )
+        ],
     )
+
+
+def _ring4_register_tiles(nbytes: int, num_blocks: int) -> int:
+    """Bound register lifetime to at most four 16-byte vectors per thread."""
+    tile_bytes = num_blocks * 128 * 16
+    if nbytes <= tile_bytes:
+        return 1
+    if nbytes <= 4 * tile_bytes:
+        return 4
+    return 0
 
 
 @debug_kernel_api
@@ -31,15 +53,23 @@ def ring4_all_reduce(
     second_peer_workspace: int,
     max_bytes: int,
     num_blocks: int = 4,
+    use_register_cache: bool = True,
+    optimize_sync: bool = True,
 ) -> torch.Tensor:
     """Sum four FP16 inputs using only the two supplied NVLink neighbor mappings.
 
     Input must be contiguous, 16-byte aligned, nonempty, and no larger than
     max_bytes. Both neighbor mappings must reference workspaces of the same
     capacity and launch geometry. The output has the input's shape and dtype.
+    Register caching only changes per-thread storage, never CTA ownership.
     """
     output = torch.empty_like(input)
-    get_ring4_all_reduce_module(num_blocks).all_reduce(
+    register_tiles = (
+        _ring4_register_tiles(input.numel() * input.element_size(), num_blocks)
+        if use_register_cache
+        else 0
+    )
+    get_ring4_all_reduce_module(num_blocks, register_tiles, optimize_sync).all_reduce(
         input.view(-1),
         output.view(-1),
         local_workspace,

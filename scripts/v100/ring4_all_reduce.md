@@ -81,6 +81,9 @@ Optional knobs:
 | --- | --- | --- |
 | `SGLANG_RING4_ORDER` | `0,1,2,3` | Cyclic ordering of **group ranks**, not physical GPU IDs |
 | `SGLANG_RING4_MAX_BYTES` | `131072` | Maximum FP16 input bytes; positive multiple of 16, at most 16 MiB |
+| `SGLANG_RING4_NUM_BLOCKS` | `4` | Fixed CTA count per communicator, from 1 through 16 |
+| `SGLANG_RING4_USE_REGISTER_CACHE` | `1` | Keep bounded small-message inputs and FP32 partials in registers |
+| `SGLANG_RING4_OPT_SYNC` | `1` | Use the CTA-to-leader release and relaxed polling path |
 
 Only four-rank, single-node groups with NVLink/P2P on every requested cycle edge
 are enabled. Other tensors (dtype, contiguity, pointer/size alignment or byte
@@ -95,4 +98,52 @@ so validate model outputs and MTP acceptance as well as throughput. Calls using
 the same communicator must be ordered, including replays of different graphs
 on different streams; concurrent independent calls need separate communicators.
 
-No V100 numerical or performance result is claimed until the GPU checks run.
+## Compare the next optimization variants
+
+The updated backend enables two independently switchable optimizations:
+
+* `SGLANG_RING4_OPT_SYNC=1`: CTA producers synchronize before the leader's
+  system-scope release store. This removes the extra per-writer fence. The
+  receiver spins with relaxed loads, then performs a matching acquire before
+  releasing its CTA; failed polls no longer invalidate L1 on SM70. Ordering
+  relies on the CTA barrier preceding the release, as described in the
+  [PTX memory model](https://docs.nvidia.com/cuda/archive/12.8.1/parallel-thread-execution/index.html#release-and-acquire-patterns).
+* `SGLANG_RING4_USE_REGISTER_CACHE=1`: small messages retain the input and FP32
+  pair sums in registers, removing an input reread and both FP32 scratch
+  accesses (5S logical local-memory bytes per rank for S input bytes). The
+  neighbor payload is still 3S. At four CTAs, input sizes through 8 KiB use
+  one vector per thread, through 32 KiB use up to four, and larger inputs use
+  the original scratch loop. Both paths share the same workspace and counters.
+
+Both settings default to 1 within the opt-in Ring4 backend. To reproduce the
+previous implementation, set both to 0 and keep `SGLANG_RING4_NUM_BLOCKS=4`.
+To isolate synchronization, enable only `SGLANG_RING4_OPT_SYNC`. Always restart
+all ranks between variants. For each variant run:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,5,4 \
+torchrun --standalone --nproc-per-node=4 \
+  scripts/v100/check_custom_all_reduce.py \
+  --backend ring4 --layers 7 --benchmark-replays 200 --stage-timeout 360 \
+  --bytes 5120 20480 81920 131072
+```
+
+`CONFIG` and `POLICY` log both switches and the fixed CTA count. Compare each
+message size's `TIMING ... max_us` using identical settings. Then compare model
+TPOT, tok/s and MTP acceptance on the same requests. Kernel duration includes
+time waiting for other ranks; a reduction in protocol overhead need not remove
+model-side arrival skew.
+
+`SGLANG_RING4_NUM_BLOCKS` accepts 1 through 16 and defaults to 4. Try 1, 2 and
+4 on the actual workload: fewer CTAs can reduce flag traffic but also reduce
+payload parallelism. The count stays fixed for a communicator across all sizes
+and graphs; changing it per call would invalidate inbox ownership. The register
+thresholds are `blocks * 128 * 16` bytes for one tile and four times that for
+four tiles. Changing the count requires restarting all ranks.
+
+CUDA 12.8 compilation and disassembly passed on SM70, SM80 and SM90 for
+1/2/4/8/16 CTAs, 0/1/4 register tiles and both sync modes (90 variants total),
+with no stack, spills, traps or illegal instructions. At four CTAs on SM70 the
+one/four-tile paths use 31/56 registers per thread. Updated GPU tests cover
+dispatch boundaries, delayed ranks and graph switching, but these optimization
+variants still need GPU correctness and performance runs.

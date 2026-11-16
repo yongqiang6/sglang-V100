@@ -1333,6 +1333,9 @@ class Envs:
     SGLANG_ENABLE_RING4_ALL_REDUCE = EnvBool(False)
     SGLANG_RING4_ORDER = EnvTuple(("0", "1", "2", "3"))
     SGLANG_RING4_MAX_BYTES = EnvInt(128 * 1024)
+    SGLANG_RING4_NUM_BLOCKS = EnvInt(4)
+    SGLANG_RING4_USE_REGISTER_CACHE = EnvBool(True)
+    SGLANG_RING4_OPT_SYNC = EnvBool(True)
     # Extra directory searched for the marlin_v100 and TurboMind SM70 libraries.
     SGLANG_V100_EXT_DIR = EnvStr(None)
 

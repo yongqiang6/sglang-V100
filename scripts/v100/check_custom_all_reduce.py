@@ -171,9 +171,6 @@ def run(args, probe):
                 comm_class = custom_all_reduce_v2.CustomAllReduceV2
                 get_all_reduce_module(torch.float16, world_size)
             else:
-                from sglang.kernels.ops.communication.ring4_all_reduce import (
-                    get_ring4_all_reduce_module,
-                )
                 from sglang.srt.distributed.device_communicators.ring4_all_reduce import (
                     Ring4AllReduce,
                 )
@@ -181,7 +178,6 @@ def run(args, probe):
                 comm_class = Ring4AllReduce
                 if world_size != 4:
                     raise RuntimeError("Ring4 requires exactly four processes")
-                get_ring4_all_reduce_module()
         with probe.stage("custom-workspace-init"):
             options = {"max_pull_size": 0} if args.push_only else {}
             comm = comm_class(group, device, **options)
@@ -191,7 +187,9 @@ def run(args, probe):
                 probe.log(
                     f"CONFIG ring4={comm.order} "
                     f"partners=({comm.first_peer},{comm.second_peer}) "
-                    f"max_bytes={comm.max_size} blocks={comm.num_blocks}"
+                    f"max_bytes={comm.max_size} blocks={comm.num_blocks} "
+                    f"register_cache={comm.use_register_cache} "
+                    f"optimize_sync={comm.optimize_sync}"
                 )
             else:
                 probe.log(
@@ -230,6 +228,8 @@ def run(args, probe):
                         comm.order,
                         comm.max_size,
                         comm.num_blocks,
+                        comm.use_register_cache,
+                        comm.optimize_sync,
                     )
                 else:
                     policy = (

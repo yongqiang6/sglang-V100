@@ -36,10 +36,12 @@ struct Ring4Workspace {
 };
 
 /// Publish the entire CTA's peer writes before its single-writer ready flag.
+template <bool kOptimizeSync>
 SGL_DEVICE void ring4_publish(uint32_t* flag, uint32_t sequence) {
-  // A release in thread 0 alone must not race other threads' remote stores.
-  // Each writer flushes to system scope before the CTA hands off to thread 0.
-  device::ptx::fence_release_sys();
+  if constexpr (!kOptimizeSync) device::ptx::fence_release_sys();
+  // The barrier must precede the leader's release: every producer's stores
+  // happen before that release through the CTA barrier's transitive ordering.
+  // The optimized path therefore needs no additional fence from each writer.
   __syncthreads();
   if (threadIdx.x == 0) {
     asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(flag), "r"(sequence) : "memory");
@@ -47,8 +49,15 @@ SGL_DEVICE void ring4_publish(uint32_t* flag, uint32_t sequence) {
 }
 
 /// Wait on a local, peer-written flag. No remote atomics or diagonal reads.
+template <bool kOptimizeSync>
 SGL_DEVICE void ring4_wait(const uint32_t* flag, uint32_t sequence) {
   if (threadIdx.x == 0) {
+    if constexpr (kOptimizeSync) {
+      // SM70 ld.acquire invalidates L1 on every poll. Poll relaxed first and
+      // perform the matching acquire once the expected flag has arrived.
+      while (device::ptx::load_relaxed_sys(flag) != sequence) {
+      }
+    }
     while (device::ptx::load_acquire_sys(flag) != sequence) {
     }
   }
@@ -56,8 +65,75 @@ SGL_DEVICE void ring4_wait(const uint32_t* flag, uint32_t sequence) {
   __syncthreads();
 }
 
+/// Keep a bounded number of input vectors and FP32 partials in registers.
+template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync>
+SGL_DEVICE void ring4_all_reduce_registers(
+    const half* __restrict__ input,
+    half* __restrict__ output,
+    Ring4Workspace<kBlocks> local,
+    Ring4Workspace<kBlocks> first_peer,
+    Ring4Workspace<kBlocks> second_peer,
+    uint32_t num_vecs,
+    uint32_t sequence) {
+  static_assert(kRegisterTiles == 1 || kRegisterTiles == 4);
+  using HalfVec = device::AlignedVector<half, 8>;
+  using FloatVec = device::AlignedVector<float, 4>;
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = kBlocks * blockDim.x;
+  HalfVec inputs[kRegisterTiles];
+  FloatVec partials[kRegisterTiles][2];
+#pragma unroll
+  for (uint32_t tile = 0; tile < kRegisterTiles; ++tile) {
+    const uint32_t vi = tid + tile * stride;
+    if (vi < num_vecs) {
+      inputs[tile].load(input, vi);
+      device::ptx::st_relaxed_16B(inputs[tile], first_peer.first(sequence), vi);
+    }
+  }
+  ring4_publish<kOptimizeSync>(first_peer.flag(sequence, 0), sequence);
+  ring4_wait<kOptimizeSync>(local.flag(sequence, 0), sequence);
+
+#pragma unroll
+  for (uint32_t tile = 0; tile < kRegisterTiles; ++tile) {
+    const uint32_t vi = tid + tile * stride;
+    if (vi < num_vecs) {
+      HalfVec received;
+      device::ptx::ld_relaxed_16B(received, local.first(sequence), vi);
+#pragma unroll
+      for (uint32_t part = 0; part < 2; ++part) {
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          const uint32_t element = part * 4 + j;
+          partials[tile][part][j] = __half2float(inputs[tile][element]) + __half2float(received[element]);
+        }
+        device::ptx::st_relaxed_16B(partials[tile][part], second_peer.second(sequence), 2 * vi + part);
+      }
+    }
+  }
+  ring4_publish<kOptimizeSync>(second_peer.flag(sequence, 1), sequence);
+  ring4_wait<kOptimizeSync>(local.flag(sequence, 1), sequence);
+
+#pragma unroll
+  for (uint32_t tile = 0; tile < kRegisterTiles; ++tile) {
+    const uint32_t vi = tid + tile * stride;
+    if (vi < num_vecs) {
+      HalfVec result;
+#pragma unroll
+      for (uint32_t part = 0; part < 2; ++part) {
+        FloatVec received;
+        device::ptx::ld_relaxed_16B(received, local.second(sequence), 2 * vi + part);
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          result[part * 4 + j] = __float2half_rn(partials[tile][part][j] + received[j]);
+        }
+      }
+      result.store(output, vi);
+    }
+  }
+}
+
 /// Two matchings on the cycle: exchange inputs, then exchange FP32 pair sums.
-template <uint32_t kBlocks>
+template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync>
 __global__ void __launch_bounds__(128) ring4_all_reduce_kernel(
     const half* __restrict__ input,
     half* __restrict__ output,
@@ -72,56 +148,62 @@ __global__ void __launch_bounds__(128) ring4_all_reduce_kernel(
   // Geometry stays fixed across shapes, so the same CTA owns each inbox range.
   const uint32_t sequence = *local.counter() + 1u;
 
-  for (uint32_t vi = tid; vi < num_vecs; vi += stride) {
-    HalfVec value;
-    value.load(input, vi);
-    device::ptx::st_relaxed_16B(value, first_peer.first(sequence), vi);
-  }
-  ring4_publish(first_peer.flag(sequence, 0), sequence);
-  ring4_wait(local.flag(sequence, 0), sequence);
-
-  for (uint32_t vi = tid; vi < num_vecs; vi += stride) {
-    HalfVec own, received;
-    own.load(input, vi);
-    device::ptx::ld_relaxed_16B(received, local.first(sequence), vi);
-#pragma unroll
-    for (uint32_t part = 0; part < 2; ++part) {
-      FloatVec partial;
-#pragma unroll
-      for (uint32_t j = 0; j < 4; ++j) {
-        const uint32_t element = part * 4 + j;
-        partial[j] = __half2float(own[element]) + __half2float(received[element]);
-      }
-      // Preserve the partial locally; a fast peer may reuse the first inbox
-      // after we have published this round's contribution.
-      device::ptx::st_relaxed_16B(partial, local.scratch(), 2 * vi + part);
-      device::ptx::st_relaxed_16B(partial, second_peer.second(sequence), 2 * vi + part);
+  if constexpr (kRegisterTiles > 0) {
+    ring4_all_reduce_registers<kBlocks, kRegisterTiles, kOptimizeSync>(
+        input, output, local, first_peer, second_peer, num_vecs, sequence);
+  } else {
+    for (uint32_t vi = tid; vi < num_vecs; vi += stride) {
+      HalfVec value;
+      value.load(input, vi);
+      device::ptx::st_relaxed_16B(value, first_peer.first(sequence), vi);
     }
-  }
-  ring4_publish(second_peer.flag(sequence, 1), sequence);
-  ring4_wait(local.flag(sequence, 1), sequence);
+    ring4_publish<kOptimizeSync>(first_peer.flag(sequence, 0), sequence);
+    ring4_wait<kOptimizeSync>(local.flag(sequence, 0), sequence);
 
-  for (uint32_t vi = tid; vi < num_vecs; vi += stride) {
-    HalfVec result;
+    for (uint32_t vi = tid; vi < num_vecs; vi += stride) {
+      HalfVec own, received;
+      own.load(input, vi);
+      device::ptx::ld_relaxed_16B(received, local.first(sequence), vi);
 #pragma unroll
-    for (uint32_t part = 0; part < 2; ++part) {
-      FloatVec own, received;
-      device::ptx::ld_relaxed_16B(own, local.scratch(), 2 * vi + part);
-      device::ptx::ld_relaxed_16B(received, local.second(sequence), 2 * vi + part);
+      for (uint32_t part = 0; part < 2; ++part) {
+        FloatVec partial;
 #pragma unroll
-      for (uint32_t j = 0; j < 4; ++j) {
-        result[part * 4 + j] = __float2half_rn(own[j] + received[j]);
+        for (uint32_t j = 0; j < 4; ++j) {
+          const uint32_t element = part * 4 + j;
+          partial[j] = __half2float(own[element]) + __half2float(received[element]);
+        }
+        // Preserve the partial locally; a fast peer may reuse the first inbox
+        // after we have published this round's contribution.
+        device::ptx::st_relaxed_16B(partial, local.scratch(), 2 * vi + part);
+        device::ptx::st_relaxed_16B(partial, second_peer.second(sequence), 2 * vi + part);
       }
     }
-    result.store(output, vi);
+    ring4_publish<kOptimizeSync>(second_peer.flag(sequence, 1), sequence);
+    ring4_wait<kOptimizeSync>(local.flag(sequence, 1), sequence);
+
+    for (uint32_t vi = tid; vi < num_vecs; vi += stride) {
+      HalfVec result;
+#pragma unroll
+      for (uint32_t part = 0; part < 2; ++part) {
+        FloatVec own, received;
+        device::ptx::ld_relaxed_16B(own, local.scratch(), 2 * vi + part);
+        device::ptx::ld_relaxed_16B(received, local.second(sequence), 2 * vi + part);
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          result[part * 4 + j] = __float2half_rn(own[j] + received[j]);
+        }
+      }
+      result.store(output, vi);
+    }
   }
   __syncthreads();
   if (threadIdx.x == 0) *local.counter() = sequence;
 }
 
-template <uint32_t kBlocks>
+template <uint32_t kBlocks, uint32_t kRegisterTiles = 0, bool kOptimizeSync = true>
 struct Ring4AllReduceKernel {
   static_assert(kBlocks >= 1 && kBlocks <= 16);
+  static_assert(kRegisterTiles == 0 || kRegisterTiles == 1 || kRegisterTiles == 4);
 
   /// Inputs/outputs are flattened views; workspace pointers remain graph-stable.
   static void
@@ -139,6 +221,7 @@ struct Ring4AllReduceKernel {
     CHECK_HOST(capacity > 0 && capacity <= 16 * 1024 * 1024 && capacity % 16 == 0);
     CHECK_HOST(elements.unwrap() > 0 && elements.unwrap() * sizeof(half) <= static_cast<uint64_t>(capacity));
     CHECK_HOST(elements.unwrap() % 8 == 0);
+    if constexpr (kRegisterTiles > 0) CHECK_HOST(elements.unwrap() / 8 <= kBlocks * 128 * kRegisterTiles);
     CHECK_HOST(local_ptr && first_peer_ptr && second_peer_ptr);
     CHECK_HOST(local_ptr % 16 == 0 && first_peer_ptr % 16 == 0 && second_peer_ptr % 16 == 0);
     CHECK_HOST(local_ptr != first_peer_ptr && local_ptr != second_peer_ptr && first_peer_ptr != second_peer_ptr);
@@ -148,7 +231,7 @@ struct Ring4AllReduceKernel {
     const auto first_peer = Ring4Workspace<kBlocks>{reinterpret_cast<uint8_t*>(first_peer_ptr), cap};
     const auto second_peer = Ring4Workspace<kBlocks>{reinterpret_cast<uint8_t*>(second_peer_ptr), cap};
     LaunchKernel(kBlocks, 128, device.unwrap())(
-        ring4_all_reduce_kernel<kBlocks>,
+        ring4_all_reduce_kernel<kBlocks, kRegisterTiles, kOptimizeSync>,
         static_cast<const half*>(input.data_ptr()),
         static_cast<half*>(output.data_ptr()),
         local,
