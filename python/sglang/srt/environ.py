@@ -1262,9 +1262,12 @@ class Envs:
     # NVFP4 MoE decode kernel for Qwen3.8 Flash Next's TP4 shape; built under
     # SGLANG_V100_DECODE_CUDA_BUILD_DIR. Off falls back to Marlin.
     SGLANG_V100_NVFP4_MOE_DECODE = EnvBool(True)
-    # Rows that kernel takes (at most 64: 16 requests x 4 draft tokens).
-    # Measured at 4 and 16; 7 keeps batched MTP verify on Marlin.
+    # Actual input token rows, including MTP verify and graph padding.
+    # Lower the cap (e.g. 7) to compare batched verify against Marlin.
     SGLANG_V100_NVFP4_MOE_DECODE_MAX_TOKENS = EnvInt(64)
+    # Store the existing half2 gate/up partials without expanding them to FP32.
+    # The 40-way reduction remains FP32; opt in until V100 timing is measured.
+    SGLANG_V100_NVFP4_MOE_HALF_PARTIALS = EnvBool(False)
     # SM70 FP16 GEMV / two-four-row GEMM for decode and MTP verify projections.
     SGLANG_SM70_DENSE_GEMV = EnvBool(True)
     # SM70 Qwen3.8 decode fusions: HC mix and inject gates, GDN and shared-expert

@@ -146,8 +146,9 @@ CUDA 12.8 compilation and disassembly passed on SM70, SM80 and SM90 for
 1/2/4/8/16 CTAs, 0/1/4 register tiles and both sync modes (90 variants total),
 with no stack, spills, traps or illegal instructions. At four CTAs on SM70 the
 one/four-tile paths use 31/56 registers per thread. Updated GPU tests cover
-dispatch boundaries, delayed ranks and graph switching, but these optimization
-variants still need GPU correctness and performance runs.
+dispatch boundaries, delayed ranks and graph switching. Dedicated GPU
+correctness tests still need to run; subsequent user-supplied model performance
+measurements are recorded below.
 
 ## Tagged packets: an opt-in latency experiment
 
@@ -227,8 +228,8 @@ workspace; changing it requires restarting all ranks.
 The existing GPU test now includes tagged graph switching, inactive CTAs,
 non-finite values and FP16 overflow cancellation. A separate tagged test
 replays large/small graphs across two simulated 32-bit tag wraps, including
-the 16-byte workspace-cap boundary. These GPU tests and tagged performance
-measurements still need to run on the target machine.
+the 16-byte workspace-cap boundary. These dedicated GPU correctness tests
+still need to run; the user-supplied tagged performance result is below.
 
 Validation completed locally: 15 tagged and six ordinary variants compiled
 and disassembled on each of SM70/80/90 (63 total), with zero stack/spills and
@@ -238,3 +239,32 @@ headers. An abstract independent-vector model explored 15,676 states for
 large/small/large and large/dummy/large calls without overwrites or deadlock;
 negative controls detect single-bank reuse and skipped dummy handshakes.
 These checks do not establish GPU execution correctness or performance.
+
+## Tagged result for the supplied V100 workload
+
+With four CTAs, the user measured the following profiles:
+
+| Branch | Calls | Separate flags | Tagged packets | Mean before/after |
+| --- | ---: | ---: | ---: | ---: |
+| Four tiles | 2020 | 40.52 ms | 59.50 ms | 20.06 / 29.46 us |
+| One tile | 120 | 8.51 ms | 6.71 ms | 70.92 / 55.92 us |
+| All-reduce total | 2140 | 49.03 ms | 66.21 ms | 22.91 / 30.94 us |
+
+The one-tile branch improves by 21.2%, but the dominant four-tile branch
+regresses by 46.8%. Total all-reduce time increases by 17.18 ms (35.0%), and
+cumulative GPU kernel time rises from 406.2 to 424.2 ms (4.4%). Other major
+compute kernels remain close to the baseline. This experiment is a net
+regression for this workload; use `SGLANG_RING4_USE_TAGGED_PACKETS=0`, retaining
+register caching, optimized synchronization and four CTAs, then restart all
+ranks. The experimental switch remains disabled by default in code.
+
+The size-dependent result is consistent with the extra packet traffic and
+polling work outweighing the synchronization savings in the larger branch;
+it does not establish an isolated bandwidth bottleneck or exact crossover
+size. Per-size microbenchmarks and cross-rank timelines are still needed.
+Selecting tagged only for the one-tile calls would arithmetically combine to
+47.23 ms, 1.8 ms below the baseline (about 0.44% of its cumulative kernel
+time), but that is a hypothetical combination of separate runs. A real hybrid
+implementation must keep each protocol's workspace and counters separate and
+be measured as one run; changing only a per-call boolean on a shared workspace
+would violate the different layout/counter contracts.

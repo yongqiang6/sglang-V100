@@ -10,9 +10,9 @@
 // independent work item per (route, 8 output columns).  The dot products use
 // native half2 FMA; FP32 reductions fuse SwiGLU and route-weighted summation.
 
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cub/block/block_radix_sort.cuh>
 #include <torch/extension.h>
 
@@ -20,6 +20,7 @@
 #include <climits>
 #include <cstdint>
 #include <cuda_fp16.h>
+#include <type_traits>
 
 namespace sm70_nvfp4_moe {
 
@@ -237,14 +238,17 @@ __device__ __forceinline__ void load_scales8(const uint8_t* encoded, half2* out)
   }
 }
 
-template <bool VectorScales>
-__global__ void __launch_bounds__(kThreads, 2) gate_up_partial_kernel(
-    const __half* __restrict__ input,
-    const uint32_t* __restrict__ weight,
-    const uint8_t* __restrict__ scales,
-    const int* __restrict__ topk_ids,
-    int num_routes,
-    float* __restrict__ partials) {
+// Compact vector stores otherwise make nvcc choose 152 registers on SM70.
+// Target 16 resident 64-thread CTAs to retain the original occupancy budget.
+template <bool VectorScales, typename Partial = float>
+__global__ void __launch_bounds__(kThreads, ((VectorScales && std::is_same_v<Partial, __half>) ? 16 : 2))
+    gate_up_partial_kernel(
+        const __half* __restrict__ input,
+        const uint32_t* __restrict__ weight,
+        const uint8_t* __restrict__ scales,
+        const int* __restrict__ topk_ids,
+        int num_routes,
+        Partial* __restrict__ partials) {
   constexpr int kQwords = kGateUp / 8;
   constexpr int kGroups = kHidden / kGroupSize;
   constexpr int kGroupsPerSplit = kGroups / kSplitK;
@@ -291,16 +295,37 @@ __global__ void __launch_bounds__(kThreads, 2) gate_up_partial_kernel(
       }
     }
   }
-  float* out = partials + ((split * num_routes + route) * kGateUp + n_base);
+  Partial* out = partials + ((split * num_routes + route) * kGateUp + n_base);
+  if constexpr (std::is_same_v<Partial, __half>) {
+    // Every partial already lives in half2 accumulators. Store their bits
+    // directly: no extra rounding or change to the 40-way FP32 reduction.
+    const uint4 packed = {
+        *reinterpret_cast<const uint32_t*>(&accum[0]),
+        *reinterpret_cast<const uint32_t*>(&accum[1]),
+        *reinterpret_cast<const uint32_t*>(&accum[2]),
+        *reinterpret_cast<const uint32_t*>(&accum[3])};
+    *reinterpret_cast<uint4*>(out) = packed;
+  } else {
 #pragma unroll
-  for (int p = 0; p < 4; ++p) {
-    out[2 * p] = __half2float(accum[p].x);
-    out[2 * p + 1] = __half2float(accum[p].y);
+    for (int p = 0; p < 4; ++p) {
+      out[2 * p] = __half2float(accum[p].x);
+      out[2 * p + 1] = __half2float(accum[p].y);
+    }
   }
 }
 
+template <typename Partial>
+__device__ __forceinline__ float gate_up_partial_to_float(Partial value) {
+  if constexpr (std::is_same_v<Partial, __half>) {
+    return __half2float(value);
+  } else {
+    return value;
+  }
+}
+
+template <typename Partial = float>
 __global__ void __launch_bounds__(kThreads, 2) gate_up_reduce_silu_kernel(
-    const float* __restrict__ partials,
+    const Partial* __restrict__ partials,
     const float* __restrict__ global_scales,
     const int* __restrict__ topk_ids,
     int num_routes,
@@ -321,9 +346,9 @@ __global__ void __launch_bounds__(kThreads, 2) gate_up_reduce_silu_kernel(
   float up = 0.0f;
 #pragma unroll
   for (int split = 0; split < kSplitK; ++split) {
-    const float* part = partials + (split * num_routes + route) * kGateUp;
-    gate += part[n];
-    up += part[n + kIntermediate];
+    const Partial* part = partials + (split * num_routes + route) * kGateUp;
+    gate += gate_up_partial_to_float(part[n]);
+    up += gate_up_partial_to_float(part[n + kIntermediate]);
   }
   const float global = global_scales[expert] * kMarlinScaleCompensation;
   gate *= global;
@@ -451,8 +476,15 @@ void decode(
       topk_weights.scalar_type() == at::kFloat && topk_weights.numel() == num_routes,
       "topk_weights must be FP32 [M, 10]");
   TORCH_CHECK(
-      gate_up_partials.scalar_type() == at::kFloat && gate_up_partials.numel() == kSplitK * num_routes * kGateUp,
+      (gate_up_partials.scalar_type() == at::kFloat || gate_up_partials.scalar_type() == at::kHalf) &&
+          gate_up_partials.numel() == kSplitK * num_routes * kGateUp,
       "gate_up_partials has the wrong shape");
+  TORCH_CHECK(
+      gate_up_partials.is_cuda() && gate_up_partials.device() == input.device() && gate_up_partials.is_contiguous(),
+      "gate_up_partials must be contiguous on the input CUDA device");
+  TORCH_CHECK(
+      gate_up_partials.scalar_type() != at::kHalf || reinterpret_cast<uintptr_t>(gate_up_partials.data_ptr()) % 16 == 0,
+      "FP16 gate_up_partials must be 16-byte aligned");
   TORCH_CHECK(
       activated.scalar_type() == at::kHalf && activated.numel() == num_routes * kIntermediate,
       "activated has the wrong shape");
@@ -462,26 +494,34 @@ void decode(
   TORCH_CHECK(
       output.scalar_type() == at::kHalf && output.numel() == batch_size * kHidden, "output has the wrong shape");
 
-  const at::cuda::OptionalCUDAGuard guard(device_of(input));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
+  const c10::cuda::OptionalCUDAGuard guard(device_of(input));
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(input.get_device());
   const int gate_up_work = num_routes * kSplitK * (kGateUp / 8);
-  const auto gate_kernel = (reinterpret_cast<uintptr_t>(w13_scales.data_ptr()) % 8 == 0)
-                               ? gate_up_partial_kernel<true>
-                               : gate_up_partial_kernel<false>;
-  gate_kernel<<<(gate_up_work + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-      reinterpret_cast<const __half*>(input.data_ptr<at::Half>()),
-      reinterpret_cast<const uint32_t*>(w13.data_ptr<int>()),
-      reinterpret_cast<const uint8_t*>(w13_scales.data_ptr()),
-      topk_ids.data_ptr<int>(),
-      num_routes,
-      gate_up_partials.data_ptr<float>());
   const int activated_work = num_routes * kIntermediate;
-  gate_up_reduce_silu_kernel<<<(activated_work + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-      gate_up_partials.data_ptr<float>(),
-      w13_global.data_ptr<float>(),
-      topk_ids.data_ptr<int>(),
-      num_routes,
-      reinterpret_cast<__half*>(activated.data_ptr<at::Half>()));
+  const auto launch_gate_up = [&](auto* partials) {
+    using Partial = std::remove_pointer_t<decltype(partials)>;
+    const auto gate_kernel = (reinterpret_cast<uintptr_t>(w13_scales.data_ptr()) % 8 == 0)
+                                 ? gate_up_partial_kernel<true, Partial>
+                                 : gate_up_partial_kernel<false, Partial>;
+    gate_kernel<<<(gate_up_work + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        reinterpret_cast<const __half*>(input.data_ptr<at::Half>()),
+        reinterpret_cast<const uint32_t*>(w13.data_ptr<int>()),
+        reinterpret_cast<const uint8_t*>(w13_scales.data_ptr()),
+        topk_ids.data_ptr<int>(),
+        num_routes,
+        partials);
+    gate_up_reduce_silu_kernel<Partial><<<(activated_work + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        partials,
+        w13_global.data_ptr<float>(),
+        topk_ids.data_ptr<int>(),
+        num_routes,
+        reinterpret_cast<__half*>(activated.data_ptr<at::Half>()));
+  };
+  if (gate_up_partials.scalar_type() == at::kHalf) {
+    launch_gate_up(reinterpret_cast<__half*>(gate_up_partials.data_ptr<at::Half>()));
+  } else {
+    launch_gate_up(gate_up_partials.data_ptr<float>());
+  }
   const int down_work = num_routes * kDownSplitK * (kHidden / 8);
   const auto down_kernel = (reinterpret_cast<uintptr_t>(w2_scales.data_ptr()) % 8 == 0) ? down_partial_kernel<true>
                                                                                         : down_partial_kernel<false>;
@@ -513,8 +553,8 @@ void topk10_softmax(torch::Tensor logits, torch::Tensor topk_weights, torch::Ten
   TORCH_CHECK(
       topk_ids.is_cuda() && topk_ids.scalar_type() == at::kInt && topk_ids.numel() == batch_size * kTopK,
       "topk_ids must be CUDA int32 [M, 10]");
-  const at::cuda::OptionalCUDAGuard guard(device_of(logits));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(logits.get_device());
+  const c10::cuda::OptionalCUDAGuard guard(device_of(logits));
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(logits.get_device());
   if (logits.scalar_type() == at::kHalf) {
     topk10_radix_half<<<batch_size, 128, 0, stream>>>(
         reinterpret_cast<const __half*>(logits.data_ptr<at::Half>()),

@@ -117,7 +117,13 @@ def sm70_nvfp4_moe_decode(
     device = hidden_states.device
     gate_up_partials = torch.empty(
         (_GATE_UP_SPLITS, num_routes, 2 * INTERMEDIATE_SIZE),
-        dtype=torch.float32,
+        # Each split's accumulator is already half2. Compact storage keeps
+        # those exact values; the reduction still adds all 40 splits in FP32.
+        dtype=(
+            torch.float16
+            if envs.SGLANG_V100_NVFP4_MOE_HALF_PARTIALS.get()
+            else torch.float32
+        ),
         device=device,
     )
     activated = torch.empty(
