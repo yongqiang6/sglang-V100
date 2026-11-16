@@ -1328,6 +1328,11 @@ class Envs:
     # one-switch SXM2): one-shot push only, for inputs up to the byte cap.
     SGLANG_CUSTOM_AR_ALLOW_PCIE = EnvBool(False)
     SGLANG_CUSTOM_AR_PCIE_MAX_BYTES = EnvInt(128 * 1024)
+    # Experimental neighbor-only two-round FP16 all-reduce on a four-GPU cycle.
+    # ORDER is a cycle of process-group ranks, after CUDA_VISIBLE_DEVICES mapping.
+    SGLANG_ENABLE_RING4_ALL_REDUCE = EnvBool(False)
+    SGLANG_RING4_ORDER = EnvTuple(("0", "1", "2", "3"))
+    SGLANG_RING4_MAX_BYTES = EnvInt(128 * 1024)
     # Extra directory searched for the marlin_v100 and TurboMind SM70 libraries.
     SGLANG_V100_EXT_DIR = EnvStr(None)
 

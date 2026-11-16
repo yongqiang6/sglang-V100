@@ -17,6 +17,15 @@ __all__ = []
 
 register_kernel(
     KernelSpec(
+        op="communication.ring4_all_reduce",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.ring4_all_reduce:ring4_all_reduce",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(7, 0))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="communication.moe_finalize_shared_gate_all_reduce",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.communication.all_reduce_fusion:moe_finalize_shared_gate_all_reduce",

@@ -42,7 +42,7 @@ FI_SUPPORTED_WORLD_SIZES = (2, 4, 8)
 AOT_SUPPORTED_WORLD_SIZES = (2, 4, 6, 8)
 # jit-eager times the naive-loop dispatch (eager heuristics); jit-graph
 # captures the calls in a CUDA graph (graph heuristics + pointer table).
-PROVIDERS = ["nccl", "aot", "jit-eager", "jit-graph", "fi"]
+PROVIDERS = ["nccl", "aot", "jit-eager", "jit-graph", "fi", "nccl-fp16", "ring4"]
 WORLD_SIZES = get_benchmark_range(WORLD_SIZES, [2, 4, 8])
 
 # ---------------------------------------------------------------------------
@@ -97,6 +97,24 @@ class NCCLAllReduceBackend:
     def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
         dist.all_reduce(tensor, group=self.group)
         return tensor
+
+
+class Ring4AllReduceBackend:
+    def __init__(self) -> None:
+        from sglang.srt.distributed.device_communicators.ring4_all_reduce import (
+            Ring4AllReduce,
+        )
+
+        device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+        self.comm = Ring4AllReduce(_init_cpu_group(), device)
+        if not self.comm.disabled:
+            register_comm_cleanup(self.comm)
+
+    def graph_context(self):
+        return self.comm.capture()
+
+    def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+        return self.comm.custom_all_reduce(tensor)
 
 
 class JITAllReduceBackend:
@@ -184,6 +202,11 @@ def _init_nccl_backend() -> NCCLAllReduceBackend:
 
 
 @cache_once
+def _init_ring4_backend() -> Ring4AllReduceBackend:
+    return Ring4AllReduceBackend()
+
+
+@cache_once
 def _init_jit_backend() -> JITAllReduceBackend:
     return JITAllReduceBackend()
 
@@ -200,6 +223,7 @@ def _init_fi_backend() -> FlashInferAllReduceBackend:
 
 BACKEND_FACTORY = {
     "nccl": _init_nccl_backend,
+    "nccl-fp16": _init_nccl_backend,
     "jit-eager": _init_jit_backend,
     "jit-graph": _init_jit_backend,
     "aot": _init_aot_backend,
@@ -249,16 +273,27 @@ def benchmark(message_KB: int, provider: str):
         marker.skip(
             f"AOT custom_all_reduce needs world_size in {AOT_SUPPORTED_WORLD_SIZES}"
         )
-    _init_all_backends()
-    backend = BACKEND_FACTORY[provider]()
     message_bytes = message_KB * 1024
+    if provider == "ring4":
+        if world_size != 4:
+            marker.skip("Ring4 requires four ranks")
+        backend = _init_ring4_backend()
+        if backend.comm.disabled or message_bytes > backend.comm.max_size:
+            marker.skip("Ring4 needs an NVLink cycle and a message within its byte cap")
+    else:
+        _init_all_backends()
+        backend = BACKEND_FACTORY[provider]()
     numel = message_bytes // DTYPE_ITEMSIZE
     device_id = int(os.environ["LOCAL_RANK"])
     device = torch.device(f"cuda:{device_id}")
-    x = torch.randn(numel, dtype=DTYPE, device=device)
+    dtype = torch.float16 if provider in ("ring4", "nccl-fp16") else DTYPE
+    x = torch.randn(numel, dtype=dtype, device=device)
     ctx_fn = backend.graph_context if not provider.endswith("eager") else None
     # Bandwidth-equivalent bytes moved by a ring all-reduce per rank.
     effective_bytes = int(x.nbytes * 2 * (world_size - 1) / world_size)
+    if provider == "ring4":
+        # One FP16 input exchange and one FP32 partial exchange per rank.
+        effective_bytes = 3 * x.nbytes
     return marker.do_bench(
         backend.all_reduce,
         input_args=(x,),

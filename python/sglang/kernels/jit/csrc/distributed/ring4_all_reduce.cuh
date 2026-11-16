@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <sgl_kernel/tensor.h>
+
+#include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/vec.cuh>
+
+#include <sgl_kernel/distributed/ptx.cuh>
+
+#include <cstdint>
+#include <cuda_fp16.h>
+
+namespace sglang {
+
+/// Raw cudaMalloc workspace layout; mirrored by ring4_workspace_size in Python.
+template <uint32_t kBlocks>
+struct Ring4Workspace {
+  uint8_t* base;
+  uint64_t capacity;
+
+  SGL_DEVICE uint8_t* first(uint32_t sequence) const {
+    return base + (sequence & 1u) * 3 * capacity;
+  }
+  SGL_DEVICE uint8_t* second(uint32_t sequence) const {
+    return first(sequence) + capacity;
+  }
+  SGL_DEVICE uint8_t* scratch() const {
+    return base + 6 * capacity;
+  }
+  SGL_DEVICE uint32_t* flag(uint32_t sequence, uint32_t round) const {
+    const auto slot = (sequence & 1u) * 2 + round;
+    return reinterpret_cast<uint32_t*>(base + 8 * capacity + (slot * kBlocks + blockIdx.x) * 128);
+  }
+  SGL_DEVICE uint32_t* counter() const {
+    return reinterpret_cast<uint32_t*>(base + 8 * capacity + 4 * kBlocks * 128) + blockIdx.x;
+  }
+};
+
+/// Publish the entire CTA's peer writes before its single-writer ready flag.
+SGL_DEVICE void ring4_publish(uint32_t* flag, uint32_t sequence) {
+  // A release in thread 0 alone must not race other threads' remote stores.
+  // Each writer flushes to system scope before the CTA hands off to thread 0.
+  device::ptx::fence_release_sys();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(flag), "r"(sequence) : "memory");
+  }
+}
+
+/// Wait on a local, peer-written flag. No remote atomics or diagonal reads.
+SGL_DEVICE void ring4_wait(const uint32_t* flag, uint32_t sequence) {
+  if (threadIdx.x == 0) {
+    while (device::ptx::load_acquire_sys(flag) != sequence) {
+    }
+  }
+  // Propagate the leader's acquire to every payload reader in this CTA.
+  __syncthreads();
+}
+
+/// Two matchings on the cycle: exchange inputs, then exchange FP32 pair sums.
+template <uint32_t kBlocks>
+__global__ void __launch_bounds__(128) ring4_all_reduce_kernel(
+    const half* __restrict__ input,
+    half* __restrict__ output,
+    Ring4Workspace<kBlocks> local,
+    Ring4Workspace<kBlocks> first_peer,
+    Ring4Workspace<kBlocks> second_peer,
+    uint32_t num_vecs) {
+  using HalfVec = device::AlignedVector<half, 8>;
+  using FloatVec = device::AlignedVector<float, 4>;
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = kBlocks * blockDim.x;
+  // Geometry stays fixed across shapes, so the same CTA owns each inbox range.
+  const uint32_t sequence = *local.counter() + 1u;
+
+  for (uint32_t vi = tid; vi < num_vecs; vi += stride) {
+    HalfVec value;
+    value.load(input, vi);
+    device::ptx::st_relaxed_16B(value, first_peer.first(sequence), vi);
+  }
+  ring4_publish(first_peer.flag(sequence, 0), sequence);
+  ring4_wait(local.flag(sequence, 0), sequence);
+
+  for (uint32_t vi = tid; vi < num_vecs; vi += stride) {
+    HalfVec own, received;
+    own.load(input, vi);
+    device::ptx::ld_relaxed_16B(received, local.first(sequence), vi);
+#pragma unroll
+    for (uint32_t part = 0; part < 2; ++part) {
+      FloatVec partial;
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        const uint32_t element = part * 4 + j;
+        partial[j] = __half2float(own[element]) + __half2float(received[element]);
+      }
+      // Preserve the partial locally; a fast peer may reuse the first inbox
+      // after we have published this round's contribution.
+      device::ptx::st_relaxed_16B(partial, local.scratch(), 2 * vi + part);
+      device::ptx::st_relaxed_16B(partial, second_peer.second(sequence), 2 * vi + part);
+    }
+  }
+  ring4_publish(second_peer.flag(sequence, 1), sequence);
+  ring4_wait(local.flag(sequence, 1), sequence);
+
+  for (uint32_t vi = tid; vi < num_vecs; vi += stride) {
+    HalfVec result;
+#pragma unroll
+    for (uint32_t part = 0; part < 2; ++part) {
+      FloatVec own, received;
+      device::ptx::ld_relaxed_16B(own, local.scratch(), 2 * vi + part);
+      device::ptx::ld_relaxed_16B(received, local.second(sequence), 2 * vi + part);
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        result[part * 4 + j] = __float2half_rn(own[j] + received[j]);
+      }
+    }
+    result.store(output, vi);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) *local.counter() = sequence;
+}
+
+template <uint32_t kBlocks>
+struct Ring4AllReduceKernel {
+  static_assert(kBlocks >= 1 && kBlocks <= 16);
+
+  /// Inputs/outputs are flattened views; workspace pointers remain graph-stable.
+  static void
+  run(tvm::ffi::TensorView input,
+      tvm::ffi::TensorView output,
+      uint64_t local_ptr,
+      uint64_t first_peer_ptr,
+      uint64_t second_peer_ptr,
+      int64_t capacity) {
+    using namespace host;
+    auto elements = SymbolicSize{"elements"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({elements}).with_dtype<half>().with_device(device).ensure_alignment(16).verify(input).verify(output);
+    CHECK_HOST(capacity > 0 && capacity <= 16 * 1024 * 1024 && capacity % 16 == 0);
+    CHECK_HOST(elements.unwrap() > 0 && elements.unwrap() * sizeof(half) <= static_cast<uint64_t>(capacity));
+    CHECK_HOST(elements.unwrap() % 8 == 0);
+    CHECK_HOST(local_ptr && first_peer_ptr && second_peer_ptr);
+    CHECK_HOST(local_ptr % 16 == 0 && first_peer_ptr % 16 == 0 && second_peer_ptr % 16 == 0);
+    CHECK_HOST(local_ptr != first_peer_ptr && local_ptr != second_peer_ptr && first_peer_ptr != second_peer_ptr);
+    CHECK_HOST(input.data_ptr() != output.data_ptr());
+    const auto cap = static_cast<uint64_t>(capacity);
+    const auto local = Ring4Workspace<kBlocks>{reinterpret_cast<uint8_t*>(local_ptr), cap};
+    const auto first_peer = Ring4Workspace<kBlocks>{reinterpret_cast<uint8_t*>(first_peer_ptr), cap};
+    const auto second_peer = Ring4Workspace<kBlocks>{reinterpret_cast<uint8_t*>(second_peer_ptr), cap};
+    LaunchKernel(kBlocks, 128, device.unwrap())(
+        ring4_all_reduce_kernel<kBlocks>,
+        static_cast<const half*>(input.data_ptr()),
+        static_cast<half*>(output.data_ptr()),
+        local,
+        first_peer,
+        second_peer,
+        static_cast<uint32_t>(elements.unwrap() / 8));
+  }
+};
+
+}  // namespace sglang

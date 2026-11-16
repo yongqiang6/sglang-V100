@@ -385,9 +385,20 @@ def dispatch_custom_allreduce(
 
     On CUDA, the JIT-compiled v2 implementation is used by default.
     Set SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2=0 to fall back to the legacy CustomAllreduce.
+    SGLANG_ENABLE_RING4_ALL_REDUCE opts four-rank groups into neighbor-only
+    two-round FP16 reduction ahead of either implementation.
     Multi-node v2 is admitted only for a single NVLink clique (see
     can_use_custom_all_reduce_v2); other cross-node groups fall back to NCCL.
     """
+    if (
+        _is_cuda
+        and envs.SGLANG_ENABLE_RING4_ALL_REDUCE.get()
+        and dist.get_world_size(group) == 4
+    ):
+        from .ring4_all_reduce import Ring4AllReduce
+
+        return Ring4AllReduce
+
     if _is_cuda and envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.get():
         from .custom_all_reduce_v2 import (
             CustomAllReduceV2,

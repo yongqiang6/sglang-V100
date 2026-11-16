@@ -2107,6 +2107,11 @@ class GroupCoordinator:
         if self.pcie_ipc_comm is not None:
             self.pcie_ipc_comm.destroy()
             self.pcie_ipc_comm = None
+        # Ring4 owns neighbor IPC mappings whose collective shutdown uses gloo.
+        if self.ca_comm is not None and getattr(
+            self.ca_comm, "needs_group_for_close", False
+        ):
+            self.ca_comm.close()
         if self.device_group is not None:
             torch.distributed.destroy_process_group(self.device_group)
             self.device_group = None

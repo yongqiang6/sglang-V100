@@ -321,6 +321,98 @@ def test_custom_all_reduce_eager_plan_follows_config() -> None:
     torch.testing.assert_close(out_ref, _eager_all_reduce(comm, inp), atol=0, rtol=0)
 
 
+@torch.inference_mode()
+def test_ring4_neighbor_only_graph_switching() -> None:
+    """Graph changes, odd collective counts and zero/non-finite data reuse inboxes."""
+    if int(os.environ.get("WORLD_SIZE", "0")) != 4:
+        pytest.skip("Ring4 is defined only for four ranks")
+    from sglang.srt.distributed.device_communicators.ring4_all_reduce import (
+        Ring4AllReduce,
+    )
+    from sglang.srt.environ import envs
+
+    group = _init_cpu_group_once()
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    with (
+        envs.SGLANG_RING4_ORDER.override("0,1,2,3"),
+        envs.SGLANG_RING4_MAX_BYTES.override(128 * 1024),
+    ):
+        comm = Ring4AllReduce(group, device)
+    if comm.disabled:
+        pytest.skip("Ring4 requires a local NVLink cycle")
+    captures = []
+    try:
+        for nbytes, calls in [(16, 1), (5120, 3), (20480, 2), (81920, 5), (131072, 1)]:
+            inp = torch.full(
+                (nbytes // 2,), comm.rank + 1, dtype=torch.float16, device=device
+            )
+            assert comm.should_custom_ar(inp)
+            dist.barrier(group=group)
+            eager_out = comm.custom_all_reduce(inp)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(
+                eager_out, torch.full_like(inp, 10), rtol=0, atol=0
+            )
+            graph = torch.cuda.CUDAGraph()
+            with comm.capture(), torch.cuda.graph(graph):
+                outputs = [comm.custom_all_reduce(inp) for _ in range(calls)]
+            captures.append((graph, inp, outputs))
+
+        patterns = [
+            (0.0, 0.0),
+            (float(comm.rank + 1), 10.0),
+            # First-round FP16 accumulation would overflow before cancellation.
+            (60000.0 if comm.rank < 2 else -60000.0, 0.0),
+            (float("nan") if comm.rank == 0 else 0.0, float("nan")),
+            (float("inf") if comm.rank == 0 else 0.0, float("inf")),
+            (-float(comm.rank + 1), -10.0),
+        ]
+        for value, expected in patterns:
+            # Switch backward and forward between different allocation/shape
+            # graphs without resetting counters. Odd calls change epoch parity.
+            for index in (4, 0, 3, 1, 2, 0, 4):
+                graph, inp, outputs = captures[index]
+                inp.fill_(value)
+                graph.replay()
+                torch.cuda.synchronize()
+                for output in outputs:
+                    torch.testing.assert_close(
+                        output,
+                        torch.full_like(output, expected),
+                        rtol=0,
+                        atol=0,
+                        equal_nan=True,
+                    )
+
+        nccl_group = _init_nccl_group_once()
+        generator = torch.Generator(device=device).manual_seed(47 + comm.rank)
+        for graph, inp, outputs in captures:
+            inp.copy_(
+                torch.randn(
+                    inp.shape, dtype=inp.dtype, device=device, generator=generator
+                )
+            )
+            reference = inp.float()
+            dist.all_reduce(reference, group=nccl_group)
+            graph.replay()
+            torch.cuda.synchronize()
+            for output in outputs:
+                torch.testing.assert_close(
+                    output, reference.half(), rtol=1e-3, atol=1e-5
+                )
+        assert not comm.should_custom_ar(
+            torch.empty(128 * 1024 // 2 + 8, dtype=torch.float16, device=device)
+        )
+        assert not comm.should_custom_ar(
+            torch.empty(1024, dtype=torch.float32, device=device)
+        )
+        misaligned = torch.empty(1025, dtype=torch.float16, device=device)[1:]
+        assert not comm.should_custom_ar(misaligned)
+    finally:
+        captures.clear()
+        comm.close()
+
+
 if __name__ == "__main__":
     # Only sweep the common world sizes (2, 4, 8, 16) by default: testing every
     # count in 2..16 serially overruns the per-file CI time budget, and numbers
