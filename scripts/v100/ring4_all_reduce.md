@@ -35,6 +35,23 @@ The script checks results before timing, logs each stage under
 `/tmp/v100-custom-ar/`, and exits on a stage timeout (180 seconds by default).
 Cold JIT compilation may need a larger `--stage-timeout`.
 
+### Illegal instruction at the first eager all-reduce
+
+The original patch used `fence.release.sys` in the shared
+`sgl_kernel/distributed/ptx.cuh` helper. That standalone fence requires SM90+;
+V100 is SM70. CUDA 12.8 ptxas accepted it for SM70, but the generated kernel
+contained two instructions rejected by nvdisasm, matching the two publication
+points. The helper now uses `fence.acq_rel.sys`, which supports SM70+ and
+provides the required release ordering. The `st.release.sys` flag store and
+`ld.acquire.sys` flag load are supported on SM70 and remain unchanged. See
+the [PTX fence target requirements](https://docs.nvidia.com/cuda/archive/12.8.1/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-membar).
+
+Update the helper in the Python installation used by torchrun, then restart
+all ranks. The JIT cache tracks transitive header contents and rebuilds the
+module after this change. The fixed full kernel compiles and disassembles for
+SM70, SM80 and SM90 with CUDA 12.8; GPU correctness and latency still require
+the checks above.
+
 The registered GPU test also exercises different graph shapes and odd call
 counts, zero and non-finite inputs, FP16 pair-overflow cancellation, and fallback
 eligibility:

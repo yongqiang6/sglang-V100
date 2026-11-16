@@ -1,0 +1,435 @@
+# 四卡 NVLink 环两轮 AllReduce：补丁原理解读
+
+对应提交：`a3dab23f76` — `[V100] Add neighbor-only two-round all-reduce for four-GPU rings`。
+
+这个补丁新增了一个面向四卡 NVLink 环的小消息 AllReduce 后端：先在相邻两卡之间交换输入，得到两卡部分和；再换一组邻居交换部分和，使四张卡都得到完整结果。两轮通信在一个 CUDA kernel 内完成。
+
+核心取舍是：**用更多有效载荷和本地缓冲区读写，换取更少的跨卡通信阶段。** 实际收益需要在目标机器上测量。
+
+## 1. 目标拓扑与 rank 映射
+
+目标物理拓扑为：
+
+```text
+GPU 0 ─── GPU 1
+  │         │
+GPU 4 ─── GPU 5
+```
+
+四条环边是 `0↔1`、`1↔5`、`5↔4`、`4↔0`，不要求对角卡 `0↔5`、`1↔4` 直接互联。
+
+设置：
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,5,4
+```
+
+后，默认 group rank 与物理 GPU 的对应关系如下。
+
+| group rank | 物理 GPU | 第一轮邻居 | 第二轮邻居 |
+| --- | --- | --- | --- |
+| 0 | GPU 0 | GPU 1 | GPU 4 |
+| 1 | GPU 1 | GPU 0 | GPU 5 |
+| 2 | GPU 5 | GPU 4 | GPU 1 |
+| 3 | GPU 4 | GPU 5 | GPU 0 |
+
+`SGLANG_RING4_ORDER=0,1,2,3` 表示 **group rank 的环顺序**，不是物理 GPU 编号。它在上述设备映射下对应物理环 `0→1→5→4→0`。
+
+配对逻辑见 [ring4_utils.py](../../python/sglang/srt/distributed/device_communicators/ring4_utils.py)：
+
+```python
+position = order.index(rank)
+first_peer = order[position ^ 1]
+second_peer = order[position ^ 3]
+```
+
+异或作用于 rank 在环上的位置。对于四个位置，`^1` 和 `^3` 分别构成两组相邻边；`^2` 才对应对角位置。
+
+## 2. 为什么两轮就能得到四卡之和
+
+假设物理 GPU 0、1、5、4 上的输入向量分别为 `a、b、c、d`，目标是每卡都得到：
+
+```text
+a + b + c + d
+```
+
+两轮的数据变化如下。
+
+| 阶段 | GPU 0 | GPU 1 | GPU 5 | GPU 4 |
+| --- | --- | --- | --- | --- |
+| 初始 | a | b | c | d |
+| 第一轮：0↔1、5↔4 | a+b | a+b | c+d | c+d |
+| 第二轮：0↔4、1↔5 | 完整和 | 完整和 | 完整和 | 完整和 |
+
+第一轮中，GPU 0 与 GPU 1 双向交换各自输入，两边分别得到 `a+b`；GPU 5 与 GPU 4 同样得到 `c+d`。
+
+第二轮改用另外两条环边，让持有 `a+b` 的 GPU 与持有 `c+d` 的 GPU 交换部分和。每卡完成一次本地加法，就得到了完整结果，因此不需要追加 AllGather。
+
+## 3. 为什么第二轮使用 FP32
+
+实际计算过程为：
+
+```text
+p = FP32(a) + FP32(b)
+q = FP32(c) + FP32(d)
+output = FP16(p + q)
+```
+
+部分和在存储和第二轮传输时保持 FP32，只在最终输出时转换回 FP16。
+
+例如，四卡同一个元素的输入为：
+
+```text
+60000, 60000, -60000, -60000
+```
+
+如果第一轮部分和存成 FP16，可能得到 `+Inf` 与 `-Inf`，最终相加成为 NaN。FP32 部分和可以保留 `120000` 与 `-120000`，最终得到 0。
+
+这不意味着结果与 NCCL 逐位一致：不同的浮点求和顺序可能带来不同舍入。因此，性能测试之外还要验证模型输出和 MTP 接受长度。
+
+FP32 也增加了第二轮的通信量：第一轮发送 `S` 字节的 FP16 输入，第二轮发送 `2S` 字节的 FP32 部分和，每卡总计发送 `3S` 字节有效载荷。
+
+## 4. 一个 CUDA kernel 内的执行过程
+
+CUDA 实现见 [ring4_all_reduce.cuh](../../python/sglang/kernels/jit/csrc/distributed/ring4_all_reduce.cuh)，Python 调用入口见 [kernel wrapper](../../python/sglang/kernels/ops/communication/ring4_all_reduce.py)。
+
+服务中的配置固定为：
+
+```text
+4 个 CTA × 每 CTA 128 个线程 = 512 个线程
+```
+
+每个线程一次处理 8 个 FP16，即 16 字节。第二轮对应的 8 个 FP32 为 32 字节，拆成两次 16 字节访问。
+
+一个 CTA 的逻辑执行顺序如下：
+
+```text
+sequence = 本 CTA 的 counter + 1
+epoch = sequence & 1
+
+1. 将本地 FP16 输入片段写入第一轮邻居的 inbox
+2. 发布第一轮 ready 标志
+3. 等待自己的第一轮 inbox ready
+
+4. 读取邻居输入，计算 FP32 部分和
+5. 将部分和保存到本地 scratch
+6. 同时将部分和写入第二轮邻居的 inbox
+7. 发布第二轮 ready 标志
+8. 等待自己的第二轮 inbox ready
+
+9. 读取本地部分和与收到的部分和，相加并转成 FP16 输出
+10. 更新本 CTA 的 counter
+```
+
+4 个 CTA 处理不同的向量片段，每个 CTA 只等待邻居上对应 CTA 的数据，不需要在 kernel 内执行全 GPU barrier。
+
+CTA 数和线程数跨消息大小保持固定，确保每段 inbox 始终由相同的 CTA 负责，使用相同的标志和计数器。
+
+**两轮通信不等于两次 kernel launch。** 这个实现只有一次 launch。标准 NCCL Ring 同样可以在一个 kernel 内执行多轮通信，因此优化目标是减少跨卡依赖阶段，而不是将六次 launch 合并成一次。[NCCL Ring 源码](https://github.com/NVIDIA/nccl/blob/master/src/device/all_reduce.h)
+
+## 5. 只映射邻卡，如何完成初始化
+
+运行时资源管理见 [Ring4AllReduce](../../python/sglang/srt/distributed/device_communicators/ring4_all_reduce.py)。
+
+初始化先检查：
+
+- 恰好四个 rank，位于同一节点，GPU 为 CUDA SM70 或以上。
+- 四卡对环顺序、消息上限和 CTA 数量的配置一致。
+- 每个 rank 与自己的两张邻卡都有 NVLink/P2P 能力。
+
+随后预编译 JIT 模块，并为每张卡分配固定工作区、导出 CUDA IPC handle。JIT 编译和 IPC 初始化的错误会通过 CPU 组交换，避免某个 rank 已经失败，其他 rank 却继续启用这条路径。
+
+四卡使用 Gloo 交换 IPC handle 元数据，但每张卡只对两张邻卡执行 IPC open。
+
+**元数据全收集不等于 GPU 内存全互联访问。** Gloo 交换属于 CPU 控制面；实际传入 kernel 的工作区指针只有：
+
+```text
+local_workspace
+first_peer_workspace
+second_peer_workspace
+```
+
+例如，GPU 0 只持有本地、GPU 1 和 GPU 4 的工作区指针，没有 GPU 5 的指针。
+
+## 6. 工作区布局与空间成本
+
+令最大输入字节数为 `C`，CTA 数量为 `N`，工作区布局为：
+
+```text
+[0, C)          epoch 0 第一轮 FP16 inbox
+[C, 3C)         epoch 0 第二轮 FP32 inbox
+
+[3C, 4C)        epoch 1 第一轮 FP16 inbox
+[4C, 6C)        epoch 1 第二轮 FP32 inbox
+
+[6C, 8C)        本地 FP32 scratch
+
+后续区域          ready flags 与本地 counters
+```
+
+两个 epoch 的 inbox 占 `6C`，本地 scratch 占 `2C`，主体合计 `8C`。
+
+ready 标志按 epoch、轮次、CTA 分开，共有 `2×2×N` 个。每个标志使用一个 128 字节隔离槽，发布时只写一个 32 位序号。每个 CTA 另有一个 32 位本地 counter。
+
+完整分配公式为：
+
+```text
+workspace_bytes = 8C + (4 × 128 + 4) × N
+```
+
+默认 `C=128 KiB`、`N=4` 时，每卡分配：
+
+```text
+1,050,640 字节，约 1.002 MiB
+```
+
+提高消息上限也会按比例增加工作区。例如把 `C` 提高到 16 MiB，工作区主体就会达到每卡 128 MiB。
+
+## 7. 双缓冲、sequence 和 scratch 分别解决什么问题
+
+### 7.1 双缓冲避免下一次调用覆盖旧消息
+
+四卡不会始终同步推进。例如，GPU 0 和 GPU 4 可能已完成第二轮交换，而 GPU 1、GPU 5 虽然发出了第一轮输入，却还没读完自己收到的数据。
+
+这时 GPU 0 可以开始下一次 AllReduce，并再次给 GPU 1 写输入。如果始终使用同一个 inbox，GPU 1 尚未读取的旧消息就可能被覆盖。
+
+补丁通过：
+
+```cpp
+epoch = sequence & 1u;
+```
+
+让连续两次调用交替使用不同 inbox。ready 标志存储完整 sequence，接收方等待的是“本次消息准备好”，而不是一个一直为真的布尔标志。
+
+重用同一 epoch 需要再推进两次调用；两组配对形成的依赖保证对应旧消息已被消费。这是协议正确性的一部分，不是仅靠分配两份内存就能自动获得的保证。
+
+### 7.2 sequence 不需要每次由 CPU 重置
+
+sequence 由 GPU 上的 CTA counter 推导：
+
+```cpp
+const uint32_t sequence = *local.counter() + 1u;
+```
+
+每次调用完成后，由该 CTA 的线程 0 更新 counter。counter 是本地、单写者状态，因此不需要远端 atomic。
+
+工作区只在初始化时清零，正常调用依靠 sequence 区分消息，不需要每次清空 inbox。
+
+### 7.3 scratch 保留本次调用自己的部分和
+
+当前 rank 发出第二轮部分和后，其他 rank 可能继续推进并复用第一轮 inbox。因此，最终计算不能重新依赖第一轮收到的数据。
+
+代码在发出第二轮消息时，同时把自己的 FP32 部分和保存到本地 scratch。最终读取的是：
+
+```text
+本地 scratch 中的部分和 + 第二轮收到的部分和
+```
+
+## 8. 跨 GPU 的内存可见性
+
+payload 和 ready 标志位于不同地址，必须保证接收方不会“先看到 ready，再读到尚未准备好的数据”。
+
+发送方的顺序为：
+
+```text
+各线程写 payload
+    ↓
+各写线程执行 fence.acq_rel.sys
+    ↓
+CTA 内 __syncthreads()
+    ↓
+线程 0 用 st.release.sys 发布 sequence
+```
+
+接收方的顺序为：
+
+```text
+线程 0 用 ld.acquire.sys 轮询 sequence
+    ↓
+CTA 内 __syncthreads()
+    ↓
+各线程读取 payload
+```
+
+各写线程参与 fence 和 CTA 同步，是为了让线程 0 的通知覆盖整个 CTA 的写入。接收端再将线程 0 的 acquire 传递给所有 payload 读取线程。`.sys` 的作用范围包含其他 GPU。[PTX 内存一致性说明](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#memory-consistency-model)
+
+**V100 指令兼容性修正：**初版调用的独立指令 `fence.release.sys` 要求 SM90+，不能用于 SM70 的 V100。CUDA 12.8 的 ptxas 接受这段代码，却生成了 NVIDIA `nvdisasm` 无法反汇编的两条指令，对应两轮发布点；实机首次 eager 执行报告 `illegal instruction`。共享 helper 已改为 SM70+ 支持的 `fence.acq_rel.sys`，以更强的 acquire-release 语义满足这里的 release 需求。`st.release.sys` 和 `ld.acquire.sys` 属于不同指令，在 SM70 上支持，保留原样。[PTX fence 架构要求](https://docs.nvidia.com/cuda/archive/12.8.1/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-membar)
+
+这里的 fence 是内存顺序操作，不是 CPU 同步；归约执行期间没有 Gloo 控制消息参与。
+
+同步标志与数据完全分开，所以全零、NaN、Inf 都是普通 payload，不会被当成“数据未到达”的标记。协议也不使用远端 atomic。
+
+## 9. CUDA Graph 为什么可以直接复用
+
+这个实现对 CUDA Graph 的要求比较简单：
+
+- 工作区与邻居 IPC 映射在初始化时固定下来。
+- 其他 GPU 只访问工作区，不直接访问本 rank 的模型输入 tensor。
+- sequence 在 GPU kernel 执行时读取和更新，没有被 Python 固定进 graph。
+
+例如，Graph A 含三次归约，Graph B 含两次归约：
+
+```text
+Graph A replay：sequence 推进三次
+Graph B replay：接着推进两次
+Graph A replay：继续推进三次
+```
+
+调用次数为奇数也不会要求 CPU 重置 epoch。不同 shape 的 graph 可以沿用同一工作区，只要调用保持有序。
+
+运行时 `capture()` 因此只保留一个 `yield`：它遵循 SGLang 的接口，不额外注册 graph-input 指针。实际 graph 记录仍由外层 CUDA Graph 框架完成。
+
+**共享同一个 communicator 的调用必须在 GPU 上有序执行。** 同一 stream 顺序调用可以；不同 stream 之间有明确依赖也可以；独立并发调用不能直接共用这份工作区。
+
+## 10. SGLang 分发和资源释放
+
+### 10.1 服务中的选择条件
+
+打开 `SGLANG_ENABLE_RING4_ALL_REDUCE` 后，[custom all-reduce 分发入口](../../python/sglang/srt/distributed/device_communicators/custom_all_reduce.py) 对四 rank 组选用 Ring4。
+
+每次调用还需满足：
+
+- 输入位于 communicator 对应设备。
+- dtype 为 FP16，tensor 连续。
+- 输入非空，大小不超过配置上限。
+- 输入字节数和起始地址均为 16 字节对齐。
+
+未通过的张量继续走现有分发，通常是 NCCL。AllGather 保持原有路径。
+
+对于 `[rows, 2560]` 的 FP16 归约张量：
+
+| 行数 | 输入大小 | 默认 128 KiB 上限内 |
+| --- | --- | --- |
+| 1 | 5 KiB | 是 |
+| 4 | 20 KiB | 是 |
+| 16 | 80 KiB | 是 |
+| 32 | 160 KiB | 否 |
+
+128 KiB 是初始实验上限，还不是实测得到的最优切换点。
+
+### 10.2 正常退出时的资源顺序
+
+正常关闭顺序为：
+
+```text
+等待本 GPU 工作完成
+    ↓
+四卡 barrier
+    ↓
+各卡关闭邻居 IPC 映射
+    ↓
+再次 barrier
+    ↓
+各卡释放自己的工作区
+```
+
+第二次 barrier 确保所有 importer 已解除映射，exporter 才释放内存。因此 [GroupCoordinator](../../python/sglang/srt/distributed/parallel_state.py) 会在销毁进程组之前调用此 communicator 的 `close()`。
+
+析构函数不发起 collective，避免其他 rank 已退出后再等待它们。
+
+## 11. 与标准 Ring 的性能取舍
+
+设每卡输入大小为 `S`，只统计发送的有效载荷：
+
+| 算法 | 通信阶段 | 每卡发送有效载荷 |
+| --- | --- | --- |
+| 标准四卡 Ring | 6 轮 | `1.5S` |
+| 当前 Ring4 | 2 轮 | `S + 2S = 3S` |
+
+标准 Ring 的 reduce-scatter 与 all-gather 合计为 `2×(4−1)` 轮；每轮按四分之一输入大小计，有效载荷合计 `1.5S`。当前 Ring4 发送一次完整 FP16 输入和一次完整 FP32 部分和，所以为 `3S`。
+
+**当前实现的有效载荷发送量是标准 Ring 的两倍。** 这里不包含 LL 协议字段、NVLink 包开销及其他实现细节，不能直接视为实际链路字节数比较。
+
+忽略多 channel、分块流水等细节，可以用下面的模型理解设计：
+
+```text
+标准 Ring：6α + 1.5S / B + 其他开销
+Ring4：    2α +   3S / B + 其他开销
+```
+
+`α` 表示通信阶段固定成本，`B` 表示有效带宽。消息小时，阶段数减少可能更重要；消息变大后，额外传输、本地 scratch 读写和 fence 成本会变得明显。
+
+这个模型不能直接预测微秒数，也不能由 `6/2` 推出三倍加速。
+
+## 12. 已做的验证与验证边界
+
+截至该补丁提交，已完成：
+
+- CUDA 12.8、SM70 内核及完整 FFI 绑定编译，包括项目固定的 `apache-tvm-ffi==0.1.11` 头文件。
+- SM70 编译报告为 38 个寄存器、没有 spill。
+- CPU 检查全部 24 种 rank 环顺序，验证通信只使用环边且四份输入均参与最终求和。
+- 有限状态模型检查三次连续调用的 rank 交错，并找到单缓冲发生覆盖的反例。
+- Python 静态检查、格式检查、测试注册检查和补丁空白检查。
+
+已经编写但尚未在 GPU 上运行的[数值测试](../../test/registered/kernels/ops/communication/test_custom_all_reduce.py)覆盖：
+
+- 不同消息大小与 CUDA Graph 之间反复切换。
+- 奇数归约次数导致的 epoch 切换。
+- 全零、NaN、Inf 和负数输入。
+- FP16 中间溢出抵消场景。
+- 随机输入与 FP32 NCCL 参考结果比较。
+- 超出大小上限、错误 dtype、地址不对齐的回退资格检查。
+
+CPU 模型验证消息流程，不能替代 GPU 内存可见性和实际驱动行为的验证。目前没有 V100 数值或性能实测结论。
+
+kernel 中的 `ring4_wait()` 没有设备端超时；测试脚本提供的阶段超时属于宿主侧诊断机制。各 rank 的调用顺序、shape 和配置仍必须一致。
+
+## 13. 在目标机器上测试
+
+### 13.1 独立正确性与延迟测试
+
+从仓库根目录、在服务使用的 Python/CUDA 环境中运行：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,5,4 \
+torchrun --standalone --nproc-per-node=4 \
+  scripts/v100/check_custom_all_reduce.py \
+  --backend ring4 --layers 7 --benchmark-replays 200
+```
+
+同口径 NCCL 对照：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,5,4 \
+NCCL_P2P_LEVEL=NVL NCCL_ALGO=Ring NCCL_PROTO=LL \
+torchrun --standalone --nproc-per-node=4 \
+  scripts/v100/check_custom_all_reduce.py \
+  --backend nccl --layers 7 --benchmark-replays 200
+```
+
+[诊断脚本](check_custom_all_reduce.py)分别记录 eager、warmup、graph 记录和 replay 阶段，日志位于 `/tmp/v100-custom-ar/`，默认每阶段超时 180 秒。首次 JIT 编译较慢时可增加 `--stage-timeout`。
+
+`--layers 7` 表示每个 graph 含七次归约，不是加载模型的七层。
+
+输出中的 `TIMING ... max_us` 是 CUDA Event 总时间除以归约次数后，四个 rank 中的最大值。它包含 graph 间空隙，并使用固定输入，是热 L2 微基准口径，不能直接等同于 profiler 中单个 kernel 的 duration。
+
+需要输入轮换测量时，现有 [benchmark](../../test/registered/kernels/benchmark/communication/bench_custom_all_reduce.py)新增了 `ring4` 与 `nccl-fp16` 两列，使用 marker 框架。
+
+### 13.2 服务中启用
+
+保留原模型、TP4、MTP 和 CUDA Graph 参数，增加：
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,5,4
+export SGLANG_ENABLE_RING4_ALL_REDUCE=1
+```
+
+不要同时传 `--disable-custom-all-reduce`。新路径不要求设置 `SGLANG_CUSTOM_AR_ALLOW_PCIE=1`。启动日志应出现 `Ring4 enabled`。
+
+| 环境变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `SGLANG_ENABLE_RING4_ALL_REDUCE` | `0` | 启用四 rank 组的 Ring4 后端 |
+| `SGLANG_RING4_ORDER` | `0,1,2,3` | group rank 的环顺序，不是物理 GPU 编号 |
+| `SGLANG_RING4_MAX_BYTES` | `131072` | 输入上限；须为 16 字节正整数倍，最大 16 MiB |
+
+更多快速使用说明见 [ring4_all_reduce.md](ring4_all_reduce.md)。
+
+## 14. 如何判断对原问题是否有效
+
+原问题中，模型 profile 的 AllReduce 平均约为 39.3 μs，而 NVLink/CUDA Graph 下的 NCCL 微基准在 10 μs 以内。比较前应统一消息大小、配置和计时口径。
+
+如果模型中多出的时间主要来自 rank 到达偏差，换成 Ring4 后，这段等待仍会出现在 `ring4_wait()` 中。
+
+因此，应同时比较单流 tok/s、TPOT、MTP 接受长度和归约本身的耗时。NCCL kernel 占比下降本身不能证明加速。
+
+这个补丁也不能被视为先前 `Capturing batches` 挂起根因的已证实修复。它提供了一条只访问邻卡、可以独立验证的通信路径。

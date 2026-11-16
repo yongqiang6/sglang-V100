@@ -194,7 +194,10 @@ SGL_DEVICE void red_add_release_sys(uint32_t* ptr, uint32_t val) {
 /// Publishes every prior write to system scope. Pair with a relaxed flag store
 /// so a peer's acquire load of that flag also observes the payload.
 SGL_DEVICE void fence_release_sys() {
-  asm volatile("fence.release.sys;" ::: "memory");
+  // Standalone fence.release requires SM90, unlike st.release/ld.acquire.
+  // Use the stronger SM70+ fence: ptxas 12.8 accepts fence.release on SM70
+  // but produces an instruction that nvdisasm rejects and V100 cannot run.
+  asm volatile("fence.acq_rel.sys;" ::: "memory");
 }
 
 /// Device-scope arrival counter. acq_rel so the winner of the count also
