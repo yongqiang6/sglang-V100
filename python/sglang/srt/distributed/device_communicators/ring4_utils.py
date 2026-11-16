@@ -17,12 +17,17 @@ def ring4_partners(rank: int, order: Sequence[int]) -> tuple[int, int]:
     return order[position ^ 1], order[position ^ 3]
 
 
-def ring4_workspace_size(max_bytes: int, num_blocks: int = 4) -> int:
-    """Two epochs of FP16/FP32 inboxes, FP32 scratch, padded flags and counters."""
+def ring4_workspace_size(
+    max_bytes: int, num_blocks: int = 4, tagged_packets: bool = False
+) -> int:
+    """Payload banks and metadata for separate flags or encoded u64 packets."""
     if max_bytes <= 0 or max_bytes % 16 or max_bytes > 16 * 1024 * 1024:
         raise ValueError("Ring4 byte cap must be a multiple of 16 in (0, 16 MiB]")
     if not 1 <= num_blocks <= 16:
         raise ValueError("Ring4 needs between one and sixteen blocks")
-    # Per epoch: max_bytes first-round input + 2*max_bytes second-round sum.
-    # Scratch is local, reused only after the preceding kernel has completed.
-    return 8 * max_bytes + (4 * 128 + 4) * num_blocks
+    # Untagged: two (C + 2C) banks and a 2C scratch. Tagged: two (2C + 4C)
+    # encoded banks, no scratch, plus u64 counters for tag-wrap generations.
+    payload_bytes = (12 if tagged_packets else 8) * max_bytes
+    metadata_begin = (payload_bytes + 127) // 128 * 128
+    counter_bytes = 8 if tagged_packets else 4
+    return metadata_begin + (4 * 128 + counter_bytes) * num_blocks

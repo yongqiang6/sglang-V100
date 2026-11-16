@@ -16,6 +16,7 @@ Usage::
 from __future__ import annotations
 
 import atexit
+import ctypes
 import itertools
 import logging
 import multiprocessing
@@ -322,12 +323,19 @@ def test_custom_all_reduce_eager_plan_follows_config() -> None:
 
 
 @pytest.mark.parametrize(
-    "num_blocks,use_register_cache,optimize_sync",
-    [(4, False, False), (4, False, True), (4, True, True), (1, True, True)],
+    "num_blocks,use_register_cache,optimize_sync,tagged_packets",
+    [
+        (4, False, False, False),
+        (4, False, True, False),
+        (4, True, True, False),
+        (1, True, True, False),
+        (4, True, True, True),
+        (1, True, True, True),
+    ],
 )
 @torch.inference_mode()
 def test_ring4_neighbor_only_graph_switching(
-    num_blocks: int, use_register_cache: bool, optimize_sync: bool
+    num_blocks: int, use_register_cache: bool, optimize_sync: bool, tagged_packets: bool
 ) -> None:
     """Graph changes, odd collective counts and zero/non-finite data reuse inboxes."""
     if int(os.environ.get("WORLD_SIZE", "0")) != 4:
@@ -345,6 +353,7 @@ def test_ring4_neighbor_only_graph_switching(
         envs.SGLANG_RING4_NUM_BLOCKS.override(num_blocks),
         envs.SGLANG_RING4_USE_REGISTER_CACHE.override(use_register_cache),
         envs.SGLANG_RING4_OPT_SYNC.override(optimize_sync),
+        envs.SGLANG_RING4_USE_TAGGED_PACKETS.override(tagged_packets),
     ):
         comm = Ring4AllReduce(group, device)
     if comm.disabled:
@@ -433,6 +442,81 @@ def test_ring4_neighbor_only_graph_switching(
         )
         misaligned = torch.empty(1025, dtype=torch.float16, device=device)[1:]
         assert not comm.should_custom_ar(misaligned)
+    finally:
+        captures.clear()
+        comm.close()
+
+
+@pytest.mark.parametrize("capacity", [16, 128 * 1024])
+@torch.inference_mode()
+def test_ring4_tagged_counter_wrap_retires_inactive_tails(capacity: int) -> None:
+    """An old large message must not satisfy a wrapped tag after small graphs."""
+    if int(os.environ.get("WORLD_SIZE", "0")) != 4:
+        pytest.skip("Ring4 is defined only for four ranks")
+    from sglang.srt.distributed.device_communicators.ring4_all_reduce import (
+        Ring4AllReduce,
+    )
+    from sglang.srt.distributed.device_communicators.ring4_utils import (
+        ring4_workspace_size,
+    )
+    from sglang.srt.environ import envs
+
+    group = _init_cpu_group_once()
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    with (
+        envs.SGLANG_RING4_ORDER.override("0,1,2,3"),
+        envs.SGLANG_RING4_MAX_BYTES.override(capacity),
+        envs.SGLANG_RING4_NUM_BLOCKS.override(4),
+        envs.SGLANG_RING4_USE_REGISTER_CACHE.override(True),
+        envs.SGLANG_RING4_OPT_SYNC.override(True),
+        envs.SGLANG_RING4_USE_TAGGED_PACKETS.override(True),
+    ):
+        comm = Ring4AllReduce(group, device)
+    if comm.disabled:
+        pytest.skip("Ring4 requires a local NVLink cycle")
+    captures = []
+    try:
+        for nbytes in (capacity, 16):
+            inp = torch.full(
+                (nbytes // 2,), comm.rank + 1, dtype=torch.float16, device=device
+            )
+            graph = torch.cuda.CUDAGraph()
+            with comm.capture(), torch.cuda.graph(graph):
+                torch.cuda._sleep(100000 * comm.rank)
+                out = comm.custom_all_reduce(inp)
+            captures.append((graph, inp, out))
+
+        def replay(index, expected):
+            graph, inp, out = captures[index]
+            graph.replay()
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(
+                out, torch.full_like(inp, expected), rtol=0, atol=0
+            )
+
+        replay(0, 10)  # Leave tag=1 in the large message's tail.
+        replay(1, 10)
+        for generation in (1, 2):
+            torch.cuda.synchronize(device)
+            dist.barrier(group=group)
+            values = (ctypes.c_uint64 * comm.num_blocks)(
+                *([generation * 2**32 - 2] * comm.num_blocks)
+            )
+            # The u64 per-CTA counters occupy the allocation's final bytes.
+            offset = (
+                ring4_workspace_size(capacity, comm.num_blocks, True)
+                - comm.num_blocks * 8
+            )
+            comm._lib.cudaMemcpy(
+                ctypes.c_void_p(comm._allocation.value + offset),
+                ctypes.cast(values, ctypes.c_void_p),
+                ctypes.sizeof(values),
+            )
+            dist.barrier(group=group)
+            replay(1, 10)  # low u32 = UINT32_MAX
+            replay(1, 10)  # low u32 = 0: cleanup both banks, preserve dummy packets
+            captures[0][1].fill_(10 * generation + comm.rank)
+            replay(0, 40 * generation + 6)  # low u32 = 1 must carry fresh data
     finally:
         captures.clear()
         comm.close()

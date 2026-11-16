@@ -432,6 +432,7 @@ export SGLANG_ENABLE_RING4_ALL_REDUCE=1
 | `SGLANG_RING4_NUM_BLOCKS` | `4` | 固定 CTA 数，范围 1–16，同一 communicator 内不随形状改变 |
 | `SGLANG_RING4_USE_REGISTER_CACHE` | `1` | 小消息缓存输入和 FP32 部分和 |
 | `SGLANG_RING4_OPT_SYNC` | `1` | 精简发布 fence，先 relaxed 轮询再 acquire |
+| `SGLANG_RING4_USE_TAGGED_PACKETS` | `0` | 实验性包内序号协议，增加传输量以减少 CTA 同步 |
 
 更多快速使用说明见 [ring4_all_reduce.md](ring4_all_reduce.md)。
 
@@ -448,3 +449,46 @@ CUDA 12.8 已验证 1/2/4/8/16 CTA、0/1/4 register tiles、两种同步模式�
 因此，应同时比较单流 tok/s、TPOT、MTP 接受长度和归约本身的耗时。NCCL kernel 占比下降本身不能证明加速。
 
 这个补丁也不能被视为先前 `Capturing batches` 挂起根因的已证实修复。它提供了一条只访问邻卡、可以独立验证的通信路径。
+
+## 15. 后续实验：数据包内携带序号
+
+用户再次提供的 profile 中，`ring4_all_reduce_kernel<4,4,true>` 的 2020 次调用累计 40.52 ms，平均约 20.06 μs；GPU kernel time 总和从 425.5 ms 降到 406.2 ms，减少约 4.5%。后续完整表补齐了 `ring4_all_reduce_kernel<4,1,true>` 的 120 次调用，累计 8.51 ms，平均约 70.92 μs。
+
+| 分支 | 次数 | 累计时间 | 平均每次 |
+| --- | --- | --- | --- |
+| 四 tile | 2020 | 40.52 ms | 20.06 μs |
+| 单 tile | 120 | 8.51 ms | 70.92 μs |
+| 合计 | 2140 | 49.03 ms | 22.91 μs |
+
+合计占当前累计 GPU kernel time 的 12.07%，相对上一版 63.16 ms 减少 22.4%，相对原始 NCCL 的 84.19 ms 减少 41.8%。单 tile 分支只占调用数的 5.6%，却占归约时间的 17.4%。默认四 CTA 下它最多处理 8 KiB；小消息反而更慢，提示调用位置与 rank 到达偏差需要进一步定位，不能由此认定链路带宽不足。Embedding 与 MTP 中有小消息归约候选，但汇总表不能确定这 120 次的具体调用位置。
+
+即使把这 120 次全部降到每次 20 μs，该累计 kernel 指标也只减少约 6.1 ms（1.5%），不等同于端到端延迟下降同样比例。当前 HC up/down 合计 63.47 ms、MoE gate/down partial 合计 63.94 ms，也应作为后续整体性能优化的重点。
+
+初次对照新协议时应保持四个 CTA。全局改成一个 CTA 会将寄存器上限从 32 KiB 降到 8 KiB，使当前四 tile 分支的所有消息退回 scratch；两个 CTA 的上限为 16 KiB。不能只为这 120 次小消息调整全局几何而忽略其余 2020 次。
+
+新增开关 `SGLANG_RING4_USE_TAGGED_PACKETS=1` 选择另一种协议，默认关闭。两轮配对、邻卡访问和 FP32 部分和保持相同，但每个 64 位数据包采用：
+
+```text
+高 32 位：本次调用序号 tag
+低 32 位：两个 FP16 输入元素，或一个 FP32 部分和
+```
+
+每次 `st.relaxed.sys.global.v2.u64` 写两个独立的包。接收方用同类型的 `ld.relaxed.sys.global.v2.u64` 读取，确认两个 tag 都匹配，再直接使用这次 load 返回的数据。这里依赖每个自然对齐的 64 位标量的 single-copy atomicity，而非整个 128 位向量原子性。因为数据和 tag 位于同一标量，不需要再用 acquire 去获取另一个地址的数据。[PTX 标量、向量与原子性说明](https://docs.nvidia.com/cuda/archive/12.8.1/parallel-thread-execution/index.html#memory-operations-on-vector-data-types)。NCCL 的 [LL 协议](https://github.com/NVIDIA/nccl/blob/master/src/device/prims_ll.h)也采用数据与标志配对的思路；这里仍采用四卡环的两轮配对归约。
+
+正常调用中，每个线程等待自己对应的数据包，两轮之间没有 CTA barrier；只保留末尾一次 CTA barrier，再更新 counter。空 CTA 的线程 0 在元数据区交换 dummy 包，继续参与两轮配对，保持不同大小 graph 切换时的进度约束。全零、NaN、Inf 的判断与序号无关。
+
+代价是每卡 wire 数据从 `3S` 增为 `6S`：第一轮编码输入为 `2S`，第二轮编码 FP32 部分和为 `4S`。工作区没有 scratch，变为两组 `2C+4C` inbox：
+
+```text
+workspace_bytes = align_up(12C, 128) + (4 × 128 + 8) × N
+```
+
+默认约 1.5 MiB/卡（1,574,944 字节）。上限仍按原始 FP16 输入字节数计算。这项实验用额外传输量换取更少同步，是否更快需要按消息大小测试。
+
+counter 改为 64 位。每当低 32 位 tag 回绕时，会执行一次额外清理：通过两轮邻居握手确认上一调用已完成，清空两组 inbox 和 dummy 包（含长期未使用的尾部），再通过两轮握手确认清理已完成。清理握手携带完整 64 位序号，使用与 dummy 包不同的地址。tag 0 专门表示空包；回绕调用在另一 epoch 中使用 `UINT32_MAX`，不破坏 epoch 交替。否则，先前大消息遗留的旧 tag 可能在很多次小消息后误匹配新调用。
+
+清理与数据使用相同的逻辑向量到 CTA 的映射。不能简单按整片字节重新分块清理，否则某个慢 CTA 的清理可能覆盖另一个已完成清理 CTA 收到的新包。
+
+在相同 CTA 数、cap、register-cache 设置下，先用开关 0 测基线，再重启所有 rank 用开关 1 测试。日志应显示 `tagged_packets=True`，profile 应出现 `ring4_all_reduce_tagged_kernel`。`SGLANG_RING4_OPT_SYNC` 只控制独立 flag 的旧协议。GPU 测试已覆盖两种协议的 graph 切换、空 CTA、数值边界，以及两次模拟 tag 回绕；实机数值与性能结果仍待验证。
+
+本地完成了 SM70/80/90 上 15 个 tagged 变体与 6 个旧协议变体的编译、反汇编（共 63 个），均无 stack、spill 或非法指令；SM70 的 6 个旧分支指令序列与前版一致。完整 TVM-FFI 导出也已编译。独立向量的抽象并发模型在大/小/大和大/dummy/大两种调用序列中，各枚举 15,676 个状态未发现覆盖或死锁；负对照能检出单缓冲覆盖与跳过空 CTA 握手导致的覆盖。这些检查不能替代 GPU 执行验证。

@@ -189,7 +189,8 @@ def run(args, probe):
                     f"partners=({comm.first_peer},{comm.second_peer}) "
                     f"max_bytes={comm.max_size} blocks={comm.num_blocks} "
                     f"register_cache={comm.use_register_cache} "
-                    f"optimize_sync={comm.optimize_sync}"
+                    f"optimize_sync={comm.optimize_sync} "
+                    f"tagged_packets={comm.tagged_packets}"
                 )
             else:
                 probe.log(
@@ -230,6 +231,7 @@ def run(args, probe):
                         comm.num_blocks,
                         comm.use_register_cache,
                         comm.optimize_sync,
+                        comm.tagged_packets,
                     )
                 else:
                     policy = (

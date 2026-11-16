@@ -13,7 +13,10 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 @cache_once
 def get_ring4_all_reduce_module(
-    num_blocks: int = 4, register_tiles: int = 0, optimize_sync: bool = True
+    num_blocks: int = 4,
+    register_tiles: int = 0,
+    optimize_sync: bool = True,
+    tagged_packets: bool = False,
 ):
     if not 1 <= num_blocks <= 16:
         raise ValueError("Ring4 needs between one and sixteen blocks")
@@ -24,12 +27,13 @@ def get_ring4_all_reduce_module(
         str(num_blocks),
         str(register_tiles),
         str(int(optimize_sync)),
+        str(int(tagged_packets)),
         cuda_files=["distributed/ring4_all_reduce.cuh"],
         cuda_wrappers=[
             (
                 "all_reduce",
                 f"Ring4AllReduceKernel<{num_blocks}, {register_tiles}, "
-                f"{str(optimize_sync).lower()}>::run",
+                f"{str(optimize_sync).lower()}, {str(tagged_packets).lower()}>::run",
             )
         ],
     )
@@ -55,6 +59,7 @@ def ring4_all_reduce(
     num_blocks: int = 4,
     use_register_cache: bool = True,
     optimize_sync: bool = True,
+    tagged_packets: bool = False,
 ) -> torch.Tensor:
     """Sum four FP16 inputs using only the two supplied NVLink neighbor mappings.
 
@@ -62,6 +67,7 @@ def ring4_all_reduce(
     max_bytes. Both neighbor mappings must reference workspaces of the same
     capacity and launch geometry. The output has the input's shape and dtype.
     Register caching only changes per-thread storage, never CTA ownership.
+    Workspace layout and counter width must match tagged_packets on all ranks.
     """
     output = torch.empty_like(input)
     register_tiles = (
@@ -69,7 +75,9 @@ def ring4_all_reduce(
         if use_register_cache
         else 0
     )
-    get_ring4_all_reduce_module(num_blocks, register_tiles, optimize_sync).all_reduce(
+    get_ring4_all_reduce_module(
+        num_blocks, register_tiles, optimize_sync, tagged_packets
+    ).all_reduce(
         input.view(-1),
         output.view(-1),
         local_workspace,

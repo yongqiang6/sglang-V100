@@ -12,26 +12,43 @@
 namespace sglang {
 
 /// Raw cudaMalloc workspace layout; mirrored by ring4_workspace_size in Python.
-template <uint32_t kBlocks>
+template <uint32_t kBlocks, bool kTagged = false>
 struct Ring4Workspace {
   uint8_t* base;
   uint64_t capacity;
 
   SGL_DEVICE uint8_t* first(uint32_t sequence) const {
-    return base + (sequence & 1u) * 3 * capacity;
+    return base + (sequence & 1u) * (kTagged ? 6 : 3) * capacity;
   }
   SGL_DEVICE uint8_t* second(uint32_t sequence) const {
-    return first(sequence) + capacity;
+    return first(sequence) + (kTagged ? 2 : 1) * capacity;
   }
   SGL_DEVICE uint8_t* scratch() const {
     return base + 6 * capacity;
   }
+  SGL_DEVICE uint64_t metadata_offset() const {
+    if constexpr (kTagged) {
+      return (12 * capacity + 127) & ~uint64_t{127};
+    } else {
+      return 8 * capacity;
+    }
+  }
   SGL_DEVICE uint32_t* flag(uint32_t sequence, uint32_t round) const {
     const auto slot = (sequence & 1u) * 2 + round;
-    return reinterpret_cast<uint32_t*>(base + 8 * capacity + (slot * kBlocks + blockIdx.x) * 128);
+    return reinterpret_cast<uint32_t*>(base + metadata_offset() + (slot * kBlocks + blockIdx.x) * 128);
   }
-  SGL_DEVICE uint32_t* counter() const {
-    return reinterpret_cast<uint32_t*>(base + 8 * capacity + 4 * kBlocks * 128) + blockIdx.x;
+  SGL_DEVICE auto counter() const {
+    auto ptr = base + metadata_offset() + 4 * kBlocks * 128;
+    if constexpr (kTagged) {
+      return reinterpret_cast<uint64_t*>(ptr) + blockIdx.x;
+    } else {
+      return reinterpret_cast<uint32_t*>(ptr) + blockIdx.x;
+    }
+  }
+  SGL_DEVICE uint64_t* cleanup_flag(uint32_t stage) const {
+    static_assert(kTagged);
+    // Keep cleanup handshakes separate from the dummy packets at offset 0.
+    return reinterpret_cast<uint64_t*>(base + metadata_offset() + (stage * kBlocks + blockIdx.x) * 128 + 32);
   }
 };
 
@@ -200,7 +217,13 @@ __global__ void __launch_bounds__(128) ring4_all_reduce_kernel(
   if (threadIdx.x == 0) *local.counter() = sequence;
 }
 
-template <uint32_t kBlocks, uint32_t kRegisterTiles = 0, bool kOptimizeSync = true>
+}  // namespace sglang
+
+#include "ring4_tagged_all_reduce.cuh"
+
+namespace sglang {
+
+template <uint32_t kBlocks, uint32_t kRegisterTiles = 0, bool kOptimizeSync = true, bool kTagged = false>
 struct Ring4AllReduceKernel {
   static_assert(kBlocks >= 1 && kBlocks <= 16);
   static_assert(kRegisterTiles == 0 || kRegisterTiles == 1 || kRegisterTiles == 4);
@@ -227,11 +250,18 @@ struct Ring4AllReduceKernel {
     CHECK_HOST(local_ptr != first_peer_ptr && local_ptr != second_peer_ptr && first_peer_ptr != second_peer_ptr);
     CHECK_HOST(input.data_ptr() != output.data_ptr());
     const auto cap = static_cast<uint64_t>(capacity);
-    const auto local = Ring4Workspace<kBlocks>{reinterpret_cast<uint8_t*>(local_ptr), cap};
-    const auto first_peer = Ring4Workspace<kBlocks>{reinterpret_cast<uint8_t*>(first_peer_ptr), cap};
-    const auto second_peer = Ring4Workspace<kBlocks>{reinterpret_cast<uint8_t*>(second_peer_ptr), cap};
+    const auto local = Ring4Workspace<kBlocks, kTagged>{reinterpret_cast<uint8_t*>(local_ptr), cap};
+    const auto first_peer = Ring4Workspace<kBlocks, kTagged>{reinterpret_cast<uint8_t*>(first_peer_ptr), cap};
+    const auto second_peer = Ring4Workspace<kBlocks, kTagged>{reinterpret_cast<uint8_t*>(second_peer_ptr), cap};
+    const auto kernel = [] {
+      if constexpr (kTagged) {
+        return ring4_all_reduce_tagged_kernel<kBlocks, kRegisterTiles>;
+      } else {
+        return ring4_all_reduce_kernel<kBlocks, kRegisterTiles, kOptimizeSync>;
+      }
+    }();
     LaunchKernel(kBlocks, 128, device.unwrap())(
-        ring4_all_reduce_kernel<kBlocks, kRegisterTiles, kOptimizeSync>,
+        kernel,
         static_cast<const half*>(input.data_ptr()),
         static_cast<half*>(output.data_ptr()),
         local,

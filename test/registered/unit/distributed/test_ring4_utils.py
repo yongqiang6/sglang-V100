@@ -39,12 +39,14 @@ class TestRing4Topology(CustomTestCase):
 
     def test_workspace_limits_preserve_vector_and_flag_alignment(self):
         for cap in (16, 5120, 20480, 81920, 128 * 1024, 16 * 1024 * 1024):
-            size = ring4_workspace_size(cap)
-            # All four cache-line-padded flag arrays and the four counters
-            # must fit after both epochs and the local FP32 partial buffer.
-            flags_begin = 8 * cap
-            self.assertEqual(flags_begin % 128, 0)
-            self.assertGreaterEqual(size, flags_begin + 4 * 4 * 128 + 4 * 4)
+            for tagged in (False, True):
+                size = ring4_workspace_size(cap, tagged_packets=tagged)
+                # Metadata must not overlap either bank's encoded payloads.
+                counter_bytes = 8 if tagged else 4
+                metadata_begin = size - (4 * 128 + counter_bytes) * 4
+                self.assertEqual(metadata_begin % 128, 0)
+                self.assertGreaterEqual(metadata_begin, (12 if tagged else 8) * cap)
+                self.assertLess(metadata_begin, (12 if tagged else 8) * cap + 128)
         for cap in (0, -16, 15, 17, 16 * 1024 * 1024 + 16):
             with self.assertRaises(ValueError):
                 ring4_workspace_size(cap)

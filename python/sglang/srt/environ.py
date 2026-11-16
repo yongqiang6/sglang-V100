@@ -1336,6 +1336,8 @@ class Envs:
     SGLANG_RING4_NUM_BLOCKS = EnvInt(4)
     SGLANG_RING4_USE_REGISTER_CACHE = EnvBool(True)
     SGLANG_RING4_OPT_SYNC = EnvBool(True)
+    # Experimental data+sequence packets; doubles wire bytes to remove CTA waits.
+    SGLANG_RING4_USE_TAGGED_PACKETS = EnvBool(False)
     # Extra directory searched for the marlin_v100 and TurboMind SM70 libraries.
     SGLANG_V100_EXT_DIR = EnvStr(None)
 

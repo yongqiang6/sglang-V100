@@ -292,8 +292,8 @@ def benchmark(message_KB: int, provider: str):
     # Bandwidth-equivalent bytes moved by a ring all-reduce per rank.
     effective_bytes = int(x.nbytes * 2 * (world_size - 1) / world_size)
     if provider == "ring4":
-        # One FP16 input exchange and one FP32 partial exchange per rank.
-        effective_bytes = 3 * x.nbytes
+        # Tagged packets add one u32 sequence per u32 of payload.
+        effective_bytes = (6 if backend.comm.tagged_packets else 3) * x.nbytes
     return marker.do_bench(
         backend.all_reduce,
         input_args=(x,),
