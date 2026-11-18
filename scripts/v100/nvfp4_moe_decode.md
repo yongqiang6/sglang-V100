@@ -75,3 +75,20 @@ python test/registered/kernels/benchmark/moe/bench_sm70_nvfp4_moe_decode.py
 测试数据是合成的，路由分布与模型实际权重不同。微基准用于判断缓冲存储的开销，服务侧仍需检查实际 token 行数、完整 MoE 时间、单请求延迟、总 tok/s 和 MTP 接受长度。
 
 本地验证：完整 C++/CUDA 源在 CUDA 12.8、SM70 下编译通过；反汇编确认紧凑分支用一次 128 位 store，原 FP32 分支为八次标量 store。两个 FP32 gate/up 变体及 FP32 归约的指令序列与修改前一致。常用紧凑分支为 61 个寄存器、零 spill。另检查了 Python 分配到原生调用边界的 14 组形状/开关组合，以及全部 63,488 个有限 FP16 位型经 FP32 再返回 FP16 均不丢失。这里没有 GPU，数值测试和实机性能测量尚未执行。
+
+## 单流 profile 计时变化：不能只看 gate/up kernel
+
+用户补充的单流 FP16 partial profile 中，固定 4 CTA 的 Ring4 合计 186.89 ms，GPU kernel time 总和 530.3 ms；固定 16 CTA 则为 182.10 ms 和 526.9 ms。两个 CTA 设置接近，不能把这次单流回归归因于固定 16 CTA。
+
+随后用户在固定 4 CTA 下关闭 FP16 partial，kernel 模板已回到 `<true, float>`，得到 Ring4 合计 196.00 ms、GPU kernel time 总和 552.5 ms；归约仍未恢复。扣除 Ring4 后为 356.50 ms，与较早 FP32 partial、4 CTA 的 357.17 ms 接近，差异几乎都集中在归约区间。当前结果不支持把 FP16 partial 开关视为归约退化的唯一原因。
+
+新 FP32 的 gate/up partial 与归约合计 40.42 ms，新 FP16 合计 28.50 ms，局部减少 11.92 ms，约 29.5%。但尚缺其他三个 rank 的同次 profile，以及不启用 profiler 的吞吐对照，不能用局部收益证明完整分布式执行受益。
+
+下一步可先保持这一诊断基准，避免同时改变其他变量：
+
+```bash
+export SGLANG_RING4_NUM_BLOCKS=4
+export SGLANG_V100_NVFP4_MOE_HALF_PARTIALS=0
+```
+
+用户随后确认，实际输出 tok/s 没有感知到明显下降。目前只能确认 profile 中归约区间变长，尚未确认真实的单流吞吐回归；也尚未证明是 profiler 额外开销导致。先保留稳定配置，使用同一请求、上下文、MTP 和 graph 配置，重复测量不启用 profiler 的输出 tok/s、TPOT 和 MTP 接受长度。若量化结果确认实际变慢，再运行 Ring4/NCCL probe 和四 rank 时序排查。不要仅凭 kernel 累计时间继续切换 MoE token 上限或 CTA 自动模式。

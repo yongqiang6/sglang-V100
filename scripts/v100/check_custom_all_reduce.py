@@ -190,7 +190,8 @@ def run(args, probe):
                     f"max_bytes={comm.max_size} blocks={comm.num_blocks} "
                     f"register_cache={comm.use_register_cache} "
                     f"optimize_sync={comm.optimize_sync} "
-                    f"tagged_packets={comm.tagged_packets}"
+                    f"tagged_packets={comm.tagged_packets} "
+                    f"regions={comm.workspace_regions}"
                 )
             else:
                 probe.log(
@@ -224,14 +225,24 @@ def run(args, probe):
             if comm is not None:
                 tensor = torch.empty(nbytes // 2, dtype=torch.float16, device=device)
                 if args.backend == "ring4":
+                    from sglang.srt.distributed.device_communicators.ring4_utils import (
+                        ring4_region_for_bytes,
+                    )
+
+                    eligible = comm.should_custom_ar(tensor)
                     policy = (
-                        comm.should_custom_ar(tensor),
+                        eligible,
                         comm.order,
                         comm.max_size,
                         comm.num_blocks,
                         comm.use_register_cache,
                         comm.optimize_sync,
                         comm.tagged_packets,
+                        (
+                            ring4_region_for_bytes(comm.workspace_regions, nbytes)
+                            if eligible
+                            else None
+                        ),
                     )
                 else:
                     policy = (

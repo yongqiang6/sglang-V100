@@ -101,7 +101,7 @@ CUDA 实现见 [ring4_all_reduce.cuh](../../python/sglang/kernels/jit/csrc/distr
 
 每个线程一次处理 8 个 FP16，即 16 字节。第二轮对应的 8 个 FP32 为 32 字节，拆成两次 16 字节访问。
 
-`SGLANG_RING4_NUM_BLOCKS` 可以在启动前调整 CTA 数，默认 4，范围 1–16。同一 communicator 的 CTA 数跨消息大小和 graph 保持固定。可先比较 1、2、4 个 CTA：减少 CTA 会减少标志发布和等待，但也会降低数据处理的并行度，需要实测取舍。
+`SGLANG_RING4_NUM_BLOCKS` 可以在启动前调整 CTA 数，默认 4；1–16 选择固定配置，同一工作区区域的 CTA 数跨消息大小和 graph 保持固定。0 启用第 17 节的自动模式，用独立区域分别处理 4 CTA 和 16 CTA。减少 CTA 会减少标志发布和等待，但也会降低数据处理的并行度，需要实测取舍。
 
 一个 CTA 的逻辑执行顺序如下：
 
@@ -429,7 +429,7 @@ export SGLANG_ENABLE_RING4_ALL_REDUCE=1
 | `SGLANG_ENABLE_RING4_ALL_REDUCE` | `0` | 启用四 rank 组的 Ring4 后端 |
 | `SGLANG_RING4_ORDER` | `0,1,2,3` | group rank 的环顺序，不是物理 GPU 编号 |
 | `SGLANG_RING4_MAX_BYTES` | `131072` | 输入上限；须为 16 字节正整数倍，最大 16 MiB |
-| `SGLANG_RING4_NUM_BLOCKS` | `4` | 固定 CTA 数，范围 1–16，同一 communicator 内不随形状改变 |
+| `SGLANG_RING4_NUM_BLOCKS` | `4` | 1–16 为固定 CTA 数；0 按消息大小在独立的 4/16 CTA 区域之间选择 |
 | `SGLANG_RING4_USE_REGISTER_CACHE` | `1` | 小消息缓存输入和 FP32 部分和 |
 | `SGLANG_RING4_OPT_SYNC` | `1` | 精简发布 fence，先 relaxed 轮询再 acquire |
 | `SGLANG_RING4_USE_TAGGED_PACKETS` | `0` | 实验性包内序号协议，增加传输量以减少 CTA 同步 |
@@ -508,3 +508,66 @@ counter 改为 64 位。每当低 32 位 tag 回绕时，会执行一次额外�
 这一大小相关的结果与包内标记增加传输量、轮询指令的代价超过同步收益相符，但仅凭聚合表不能断言带宽瓶颈或精确切换点。仍应结合按消息大小的微基准和各 rank 时间线判断。
 
 若只让单 tile 走 tagged，把两次测试的分支时间直接组合，算术结果是 47.23 ms，比原基线少 1.8 ms，约为原累计 kernel time 的 0.44%。这只是跨两次运行的假设估算，不能当作混合协议的实测收益。两种协议的工作区布局和 counter 宽度不同，真实混合实现必须分开保存工作区与计数状态，不能在同一工作区上直接按大小切换布尔值。
+
+## 17. 单流与四并发之间自动选择 CTA 数
+
+四并发加 MTP、同样使用 FP16 MoE partial 时，固定 4 CTA 的 Ring4 累计 177.30 ms，固定 16 CTA 后降到 60.70 ms，减少 65.8%；GPU kernel time 总和从 828.7 ms 降到 716.8 ms，减少 13.5%。主要分支从 `<4,0,true>` 变为 `<16,4,true>`，重新进入寄存器缓存路径。
+
+用户随后补充了同样使用 FP16 partial、固定 4 CTA 的单流结果，修正后的对照为：
+
+| 单流配置 | Ring4 合计 | GPU kernel time 总和 | 扣除 Ring4 后 |
+| --- | --- | --- | --- |
+| 明确重测 `3bc1df7`，MTP 50%，130 tok/s | 36.61 ms / 2140 次 | 397.6 ms | 360.99 ms |
+| 较早的 4 CTA、FP32 partial | 49.03 ms / 2140 次 | 406.2 ms | 357.17 ms |
+| 新的 4 CTA、FP16 partial | 186.89 ms / 2138 次 | 530.3 ms | 343.41 ms |
+| 新的 16 CTA、FP16 partial | 182.10 ms / 2139 次 | 526.9 ms | 344.80 ms |
+| 新的 4 CTA、恢复 FP32 partial | 196.00 ms / 2140 次 | 552.5 ms | 356.50 ms |
+
+新的 4/16 CTA 单流结果接近，因此撤回此前“固定 16 CTA 导致这次单流退化”的归因。随后恢复 FP32 partial，Ring4 仍未恢复：与较早 FP32 参考相比，归约增加 146.97 ms，其他 kernel 总和只相差 -0.67 ms，几乎完全一致。因此当前数据也不支持把 FP16 partial 开关视为这次归约退化的唯一原因。
+
+新 FP32 的 gate/up partial 加归约合计 40.42 ms，FP16 为 28.50 ms，局部减少 11.92 ms。这个 kernel 级收益尚不能替代不启用 profiler 的端到端吞吐或四 rank 验证。归约内部包含等待其他 rank 的时间，其他卡的前序计算变慢、到达时间差、profiling 影响或协议/传输变化，都可能表现为 Ring4 时间增加；单个 rank 的汇总表不能区分它们。
+
+下一步固定 4 CTA，先记录不启用 profiler 的实际 tok/s，再在 GPU 空闲时用已有脚本分别测 Ring4 与 NCCL，统一消息大小和 CUDA-event 计时口径。若独立 probe 快、模型中慢，再对照同一次运行的四 rank 时序和 kernel 模板；独立 probe 快也不能单独排除模型计算与通信的相互影响。
+
+用户随后补充：实际输出 tok/s 没有感知到明显下降。这个观察还不是严格的吞吐对照，但说明目前尚未确认真实的单流服务回归，只确认了 profiling 中 Ring4 kernel 区间变长。profiling 期间的跨 rank 到达差或额外开销是候选原因，尚未由四 rank 时序证明。
+
+因此先不继续根据这张汇总表调整 kernel。固定请求、上下文、MTP 和 graph 配置，在不启用 profiler 的条件下分别复测单流和四并发，记录输出 tok/s、TPOT 和 MTP 接受长度。若量化测试确认实际速度下降，再继续上面的独立 probe 与四 rank 时序排查。
+
+下面的自动模式仍是基于寄存器容量的实验，动机来自四并发 profile 中大消息归约时间下降，不能视为已修复单流 profile 计时增长。其端到端收益及小消息选择 4 CTA 的效果，均需在其他条件一致、不启用 profiler 的运行中确认。
+
+### 按已知快提交进一步隔离
+
+用户明确重测 `3bc1df7926102ea12d201ac4be1e3a834dc3a399`：单流 MTP 50%，报告输出 130 tok/s；四 tile 为 33.11 ms / 2020 次，平均 16.39 μs；单 tile 为 3.50 ms / 120 次，平均 29.17 μs。合计 36.61 ms。后续 FP32 profile 的 196.00 ms 约为这个归约区间的 5.35 倍，但新版本相同条件下的实际 tok/s 仍待提供，不能把该倍数直接当作吞吐回归。
+
+此提交之后只有两次本地提交：`9b828c644a` 加 tagged，`72ec0320c3` 加 FP16 MoE partial。源码检查后，又在 CUDA 12.8、SM70 下分别按单个 JIT 实例重编译了旧/新普通分支。`(blocks, tiles)=(4,1),(4,4),(16,1),(16,4)` 四组的 ELF `.text` 机器码字节（包括调度控制）以及 kernel 的 `.nv.info` 元数据均完全一致；寄存器分别为 31/56，均无 stack/spill。普通分支的工作区布局、默认开关和 JIT 编译参数也保持原逻辑。验证产物位于开发机 `/tmp/ring4-baseline-3bc-compare/`，这个结论仅覆盖本地工具链，不能证明用户机器加载的实际模块及运行状态一致。
+
+用户报告中间提交 `9b828c644a` 关闭 tagged 后与 `3bc1df7` 的结果一致。接下来对照 `72ec0320c3` 和两次运行的条件。该提交即使关闭 FP16 partial，也会加载新版 CUDA 扩展，Python 仍分配 FP32 中间缓冲。本地用 CUDA 12.8 分别编译两版 SM70 device 代码，FP32 路径涉及的八个 kernel 指令段逐字节一致，覆盖 gate/up、down、归约和两种 router kernel。这个静态检查只覆盖 device 代码，扩展加载与 graph replay 仍需在实机验证。
+
+实机对照用干净的 `72ec0320c3`，固定 4 CTA，关闭 tagged 与 FP16 partial。核对实际导入的 SGLang 路径和启动配置，预热后用相同请求先测不开 profiler 的 tok/s，再按相同方式采集 profile。基线列出了 260 次 `fast_topk`，后续汇总没有列出该行，可能与汇总截断、工作负载或分发差异有关。
+
+固定 4 CTA 的寄存器容量是 `4 × 128 × 16 × 4 = 32768` 字节，固定 16 CTA 则是 131072 字节。新的 `SGLANG_RING4_NUM_BLOCKS=0` 模式按实际输入字节数选择：
+
+| 输入消息 | CTA 数 | 原生 kernel 分支 |
+| --- | --- | --- |
+| ≤ 8 KiB | 4 | `<4,1,true>` |
+| > 8 KiB 且 ≤ 32 KiB | 4 | `<4,4,true>` |
+| > 32 KiB 且 ≤ 默认 128 KiB 上限 | 16 | `<16,4,true>` |
+
+这里假设寄存器缓存和优化同步均开启、tagged 关闭。对 FP16 `[M,2560]`，每行 5120 字节，6 行仍用 4 CTA，7 行起用 16 CTA；16 行是 80 KiB，20 行是 100 KiB。M 来自实际张量，包含 MTP 验证行和 graph padding。1–16 的显式配置仍是固定 CTA，默认值仍为 4，只有设为 0 才启用自动选择。
+
+不能仅在原来的共享 workspace 上更改 launch grid：数据由 `vi = blockIdx × 128 + threadIdx + tile × blocks × 128` 分配给 CTA，而 metadata 中各轮 flag 的步长也取决于 blocks。慢 rank 尚未消费旧数据时，另一种 geometry 的写入和 counter 会破坏这个对应关系。
+
+自动模式因此为 4 CTA 与 16 CTA 各保留独立的 payload banks、flags 和 counters。两个区域放在同一个 cudaMalloc 分配内，起点按 128 字节对齐；每个 rank 仍只打开两个邻居的 IPC 映射。4 CTA 区域容量最多 32 KiB，16 CTA 区域覆盖配置的完整上限。默认上限下，普通协议每 rank 约占 1.26 MiB。每次调用给本地和两个 peer 指针加同一个区域偏移，并把对应区域的 capacity、blocks 传给已有 kernel。
+
+每个区域内部的 geometry 始终固定，自己的 counter 只统计进入该区域的调用；不同 graph 或同一 graph 中交替出现大小消息，也不会重置 counter 或共享数据区。所有模板和区域在初始化时创建，capture/replay 路径无需重新编译或注册输入。该设计要求各 rank 的 collective 顺序和消息大小一致，调用仍须在 GPU 上有序，不能把它当成独立并发 collective 的支持。
+
+测试配置：
+
+```bash
+export SGLANG_RING4_NUM_BLOCKS=0
+export SGLANG_RING4_USE_REGISTER_CACHE=1
+export SGLANG_RING4_OPT_SYNC=1
+export SGLANG_RING4_USE_TAGGED_PACKETS=0
+```
+
+重启全部 rank。日志应显示 `blocks=0` 和 `regions=[(32768, 4), (131072, 16)]`。用相同请求分别复测单流和四并发，检查归约分支、总 tok/s、单请求延迟和 MTP 接受长度。CPU 边界/布局检查与新增 GPU graph 切换测试见英文使用文档；自动模式的 GPU 数值与性能仍需实机验证。

@@ -1,6 +1,6 @@
 """GPU-independent layout and topology rules for the four-rank ring collective."""
 
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 
 def ring4_partners(rank: int, order: Sequence[int]) -> tuple[int, int]:
@@ -31,3 +31,51 @@ def ring4_workspace_size(
     metadata_begin = (payload_bytes + 127) // 128 * 128
     counter_bytes = 8 if tagged_packets else 4
     return metadata_begin + (4 * 128 + counter_bytes) * num_blocks
+
+
+class Ring4WorkspaceRegion(NamedTuple):
+    """One fixed geometry's private payloads, flags and counters in an allocation."""
+
+    max_bytes: int
+    num_blocks: int
+    offset: int
+    size_bytes: int
+
+
+def ring4_workspace_regions(
+    max_bytes: int, num_blocks: int = 4, tagged_packets: bool = False
+) -> tuple[Ring4WorkspaceRegion, ...]:
+    """Plan fixed geometry, or 4/16-CTA regions for the opt-in zero/auto mode.
+
+    The four-CTA register path covers 32 KiB. Larger messages get sixteen
+    CTAs, whose register path covers 128 KiB. Each geometry needs its own
+    payloads AND counters: differently sized graphs may advance at different
+    rates across ranks, so changing geometry on a shared inbox is unsafe.
+    """
+    if num_blocks == 0:
+        small_cap = min(max_bytes, 32 * 1024)
+        geometries = [(small_cap, 4)]
+        if max_bytes > small_cap:
+            geometries.append((max_bytes, 16))
+    else:
+        geometries = [(max_bytes, num_blocks)]
+    regions = []
+    end = 0
+    for capacity, blocks in geometries:
+        size = ring4_workspace_size(capacity, blocks, tagged_packets)
+        # Keep flags 128-byte aligned and payload vector accesses 16-byte aligned.
+        offset = (end + 127) // 128 * 128
+        regions.append(Ring4WorkspaceRegion(capacity, blocks, offset, size))
+        end = offset + size
+    return tuple(regions)
+
+
+def ring4_region_for_bytes(
+    regions: Sequence[Ring4WorkspaceRegion], nbytes: int
+) -> Ring4WorkspaceRegion:
+    """Select by host-known tensor size, without GPU state or allocation."""
+    if nbytes > 0:
+        for region in regions:
+            if nbytes <= region.max_bytes:
+                return region
+    raise ValueError(f"Ring4 message size {nbytes} is outside the workspace plan")

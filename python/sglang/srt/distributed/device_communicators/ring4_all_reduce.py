@@ -22,7 +22,8 @@ from sglang.kernels.ops.communication.ring4_all_reduce import (
 from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from sglang.srt.distributed.device_communicators.ring4_utils import (
     ring4_partners,
-    ring4_workspace_size,
+    ring4_region_for_bytes,
+    ring4_workspace_regions,
 )
 from sglang.srt.environ import envs
 
@@ -61,9 +62,11 @@ class Ring4AllReduce:
         self.max_size = envs.SGLANG_RING4_MAX_BYTES.get()
         if max_size is not None:
             self.max_size = min(self.max_size, max_size)
-        workspace_size = ring4_workspace_size(
+        self.workspace_regions = ring4_workspace_regions(
             self.max_size, self.num_blocks, self.tagged_packets
         )
+        last_region = self.workspace_regions[-1]
+        workspace_size = last_region.offset + last_region.size_bytes
 
         # Agree before allocating or launching: different capacities/geometry or
         # rank order would otherwise make peers poll incompatible inboxes.
@@ -74,6 +77,7 @@ class Ring4AllReduce:
             self.use_register_cache,
             self.optimize_sync,
             self.tagged_packets,
+            self.workspace_regions,
         )
         configs = [None] * self.world_size
         dist.all_gather_object(configs, config, group=group)
@@ -91,10 +95,14 @@ class Ring4AllReduce:
         # compilation is needed by capture() or by the first graph replay.
         error = None
         try:
-            for tiles in (0, 1, 4) if self.use_register_cache else (0,):
-                get_ring4_all_reduce_module(
-                    self.num_blocks, tiles, self.optimize_sync, self.tagged_packets
-                )
+            for region in self.workspace_regions:
+                for tiles in (0, 1, 4) if self.use_register_cache else (0,):
+                    get_ring4_all_reduce_module(
+                        region.num_blocks,
+                        tiles,
+                        self.optimize_sync,
+                        self.tagged_packets,
+                    )
         except Exception as exc:
             error = repr(exc)
         errors = [None] * self.world_size
@@ -107,7 +115,7 @@ class Ring4AllReduce:
         logger.info(
             "Ring4 enabled: rank=%d cycle=%s partners=(%d,%d) max_bytes=%d "
             "workspace=%d bytes blocks=%d register_cache=%s optimize_sync=%s "
-            "tagged_packets=%s; "
+            "tagged_packets=%s regions=%s; "
             "FP16 input, FP32 pair sums, neighbor IPC only",
             self.rank,
             self.order,
@@ -119,6 +127,10 @@ class Ring4AllReduce:
             self.use_register_cache,
             self.optimize_sync,
             self.tagged_packets,
+            [
+                (region.max_bytes, region.num_blocks)
+                for region in self.workspace_regions
+            ],
         )
 
     def _has_neighbor_links(self) -> bool:
@@ -209,13 +221,16 @@ class Ring4AllReduce:
         )
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
+        region = ring4_region_for_bytes(
+            self.workspace_regions, input.numel() * input.element_size()
+        )
         return ring4_all_reduce(
             input,
-            self._allocation.value,
-            self.first_peer_ptr,
-            self.second_peer_ptr,
-            self.max_size,
-            self.num_blocks,
+            self._allocation.value + region.offset,
+            self.first_peer_ptr + region.offset,
+            self.second_peer_ptr + region.offset,
+            region.max_bytes,
+            region.num_blocks,
             self.use_register_cache,
             self.optimize_sync,
             self.tagged_packets,
@@ -223,8 +238,8 @@ class Ring4AllReduce:
 
     @contextmanager
     def capture(self):
-        # Inputs are normal captured pointers. Only the fixed workspace is
-        # shared; there is no graph-input registration or phase reset.
+        # Each geometry's workspace and counters persist across all graphs;
+        # selection uses tensor shape only. No registration or phase reset.
         yield
 
     def _close_mappings(self) -> None:

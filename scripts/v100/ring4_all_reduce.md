@@ -81,7 +81,7 @@ Optional knobs:
 | --- | --- | --- |
 | `SGLANG_RING4_ORDER` | `0,1,2,3` | Cyclic ordering of **group ranks**, not physical GPU IDs |
 | `SGLANG_RING4_MAX_BYTES` | `131072` | Maximum FP16 input bytes; positive multiple of 16, at most 16 MiB |
-| `SGLANG_RING4_NUM_BLOCKS` | `4` | Fixed CTA count per communicator, from 1 through 16 |
+| `SGLANG_RING4_NUM_BLOCKS` | `4` | `1..16`: fixed CTA count; `0`: 4 CTAs through 32 KiB, 16 CTAs above |
 | `SGLANG_RING4_USE_REGISTER_CACHE` | `1` | Keep bounded small-message inputs and FP32 partials in registers |
 | `SGLANG_RING4_OPT_SYNC` | `1` | Use the CTA-to-leader release and relaxed polling path |
 | `SGLANG_RING4_USE_TAGGED_PACKETS` | `0` | Experimental u64 data/sequence packets, larger workspace and wire traffic |
@@ -129,18 +129,19 @@ torchrun --standalone --nproc-per-node=4 \
   --bytes 5120 20480 81920 131072
 ```
 
-`CONFIG` and `POLICY` log both switches and the fixed CTA count. Compare each
+`CONFIG` and `POLICY` log both switches and the CTA workspace regions. Compare each
 message size's `TIMING ... max_us` using identical settings. Then compare model
 TPOT, tok/s and MTP acceptance on the same requests. Kernel duration includes
 time waiting for other ranks; a reduction in protocol overhead need not remove
 model-side arrival skew.
 
-`SGLANG_RING4_NUM_BLOCKS` accepts 1 through 16 and defaults to 4. Try 1, 2 and
-4 on the actual workload: fewer CTAs can reduce flag traffic but also reduce
-payload parallelism. The count stays fixed for a communicator across all sizes
-and graphs; changing it per call would invalidate inbox ownership. The register
-thresholds are `blocks * 128 * 16` bytes for one tile and four times that for
-four tiles. Changing the count requires restarting all ranks.
+`SGLANG_RING4_NUM_BLOCKS` defaults to 4. Values 1 through 16 select one fixed
+geometry across all sizes and graphs. Fewer CTAs can reduce flag traffic but
+also reduce payload parallelism. The register thresholds are
+`blocks * 128 * 16` bytes for one tile and four times that for four tiles.
+Changing geometry on the same inbox would invalidate CTA ownership. The new
+zero/auto mode therefore uses independent inboxes, as described below.
+Changing the setting requires restarting all ranks.
 
 CUDA 12.8 compilation and disassembly passed on SM70, SM80 and SM90 for
 1/2/4/8/16 CTAs, 0/1/4 register tiles and both sync modes (90 variants total),
@@ -268,3 +269,151 @@ time), but that is a hypothetical combination of separate runs. A real hybrid
 implementation must keep each protocol's workspace and counters separate and
 be measured as one run; changing only a per-call boolean on a shared workspace
 would violate the different layout/counter contracts.
+
+## Automatic CTA selection for single-request and batched MTP
+
+The supplied four-concurrent-request profiles used compact FP16 MoE partials:
+
+| Metric | Fixed 4 CTAs | Fixed 16 CTAs |
+| --- | ---: | ---: |
+| Ring4 total | 177.30 ms / 2140 calls | 60.70 ms / 2140 calls |
+| Dominant Ring4 branch | 172.17 ms / 2020 scratch calls | 58.03 ms / 2020 four-tile calls |
+| Cumulative GPU kernel time | 828.7 ms | 716.8 ms |
+
+Sixteen CTAs reduced cumulative Ring4 time by 65.8% and cumulative kernel time
+by 13.5% for that four-request workload. The subsequent single-request results
+do not establish a single-request advantage for four CTAs:
+
+| Single-request run | Ring4 total | GPU kernel sum | Sum excluding Ring4 |
+| --- | ---: | ---: | ---: |
+| Explicit `3bc1df7926102ea12d201ac4be1e3a834dc3a399` retest, MTP 50%, 130 tok/s | 36.61 ms / 2140 calls | 397.6 ms | 360.99 ms |
+| Earlier 4 CTAs, FP32 MoE partials | 49.03 ms / 2140 calls | 406.2 ms | 357.17 ms |
+| New 4 CTAs, FP16 MoE partials | 186.89 ms / 2138 calls | 530.3 ms | 343.41 ms |
+| New 16 CTAs, FP16 MoE partials | 182.10 ms / 2139 calls | 526.9 ms | 344.80 ms |
+| New 4 CTAs, FP32 MoE partials restored | 196.00 ms / 2140 calls | 552.5 ms | 356.50 ms |
+
+The matched FP16-partial runs are close for both CTA settings. Therefore the
+earlier attribution of the single-request slowdown to sixteen CTAs is
+withdrawn. Restoring FP32 partials also does not recover the older Ring4 time:
+the new FP32 run spends 146.97 ms more in Ring4, while its other kernels total
+only 0.67 ms less than the older FP32 reference. Gate/up plus its reduction is
+40.42 ms with FP32 versus 28.50 ms with FP16, so the local storage optimization
+has the expected compute-side benefit in these supplied profiles. It is not
+enough to establish unprofiled end-to-end or all-rank benefit.
+
+Ring4 includes waits for peer producers. The summaries cannot distinguish
+slower peers, arrival skew, profiling effects and protocol/transport latency.
+The persistent profile-time increase with partials off does not support
+treating that switch as its sole cause. The user subsequently reported no
+noticeable drop in actual output tok/s. This is qualitative rather than a
+controlled throughput measurement, but it means an actual single-request
+serving regression has not been established. Only the increase in measured
+Ring4 kernel intervals is confirmed; profiler-period arrival skew or overhead
+is a candidate explanation, not a proven cause.
+
+Do not keep changing kernels solely to reduce this profile sum. First repeat
+the same single-request and four-request workloads without profiling and
+compare wall-clock output tok/s, TPOT and MTP acceptance. If that establishes
+a material regression, use the existing model-free Ring4/NCCL probe under the
+same idle-GPU conditions and timing method, then compare all four ranks'
+timelines and kernel variants. A low standalone latency does not by itself
+rule out communication/compute interactions in the model.
+
+Auto mode below is a capacity-based experiment motivated by the four-request
+profile improvement; it is not an established fix for the single-request
+profile-time increase. Its end-to-end benefit, and the choice of four CTAs for
+small messages, still need measurement in otherwise-matched unprofiled runs.
+
+The explicit known-good commit retest measured 33.11 ms / 2020 four-tile
+calls (16.39 us each), plus 3.50 ms / 120 one-tile calls (29.17 us each),
+with single-request MTP 50% and reported 130 output tok/s. The later FP32
+profile's 196.00 ms Ring4 sum is 5.35 times that interval, but actual output
+tok/s for the later version under the same workload has not yet been supplied.
+Do not convert that kernel-time ratio into a throughput regression claim.
+
+The only committed changes after `3bc1df7` are `9b828c644a` (tagged packets)
+and `72ec0320c3` (optional FP16 MoE partials). With tagged off, local CUDA 12.8
+SM70 recompilation of individual JIT-style modules found all four pairs
+`(blocks, tiles) = (4,1), (4,4), (16,1), (16,4)` identical between the baseline
+and current ordinary branch in ELF `.text` bytes, including scheduling control,
+and per-kernel `.nv.info` metadata. The one/four-tile kernels use 31/56 registers
+and no stack or spills. Workspace sizing, default knobs and JIT compiler flags
+also preserve the ordinary baseline configuration. Artifacts are in
+`/tmp/ring4-baseline-3bc-compare/` on the development host. This verifies the
+local compiler result, not the target machine's built modules or runtime.
+
+The user reported that the intermediate commit `9b828c644a` matched the
+`3bc1df7` result with tagged packets off. This narrows the comparison to
+`72ec0320c3` and differences between the runs. With FP16 partials off, the
+Python wrapper still allocates FP32 scratch and loads the revised CUDA
+extension. Local CUDA 12.8 SM70 builds of the device code from each commit
+produced identical machine-code bytes for all eight kernels used by the FP32
+path, including the down kernels and both router kernels. The device-only
+comparison does not exercise extension loading or graph replay.
+
+Compare a clean `72ec0320c3` checkout with tagged packets and FP16 partials
+off against the intermediate commit. Check the imported SGLang path and
+startup settings, warm up the same workload, then measure output tok/s without
+profiling before collecting an equivalent profile. The baseline lists 260
+`fast_topk` calls while the later pasted summaries omit that row. A difference
+in summary cutoff, workload or dispatch can account for the omission.
+
+Use this opt-in mode to select from both measured geometries in one process:
+
+```bash
+export SGLANG_RING4_NUM_BLOCKS=0
+export SGLANG_RING4_USE_REGISTER_CACHE=1
+export SGLANG_RING4_OPT_SYNC=1
+export SGLANG_RING4_USE_TAGGED_PACKETS=0
+```
+
+Messages through 32 KiB use four CTAs, and larger messages use sixteen. For
+FP16 `[rows, 2560]`, each row is 5120 bytes: up to six rows select four CTAs;
+sixteen/twenty rows (80/100 KiB) select sixteen. This follows the tensor's
+actual byte size, including MTP verify rows and CUDA-graph padding, not a
+request-count estimate. The input cap stays at 128 KiB by default. If it is
+raised above that, messages beyond the sixteen-CTA register limit still use
+the existing scratch path.
+
+Each geometry has its own payload banks, flags and counters. Both regions
+live in one zero-initialized cudaMalloc allocation, separated at 128-byte
+boundaries; each rank still opens exactly its two neighbor IPC mappings.
+The smaller region is capped at 32 KiB. At the default 128 KiB cap, untagged
+auto mode uses 1,321,152 bytes (about 1.26 MiB) per rank, versus 1,050,640 bytes
+for fixed four CTAs. A cap of at most 32 KiB allocates only the four-CTA region.
+Kernel templates for all regions are loaded before graph capture. Per-call
+selection reads host-known shape only, adds the same region offset to all
+three mapped pointers, and captures the existing fixed-geometry kernel.
+It neither resets counters nor changes a region's CTA ownership.
+
+Restart all ranks, then first check the size boundary and graph transitions:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,5,4 \
+SGLANG_RING4_NUM_BLOCKS=0 \
+torchrun --standalone --nproc-per-node=4 \
+  scripts/v100/check_custom_all_reduce.py \
+  --backend ring4 --layers 7 --benchmark-replays 200 --stage-timeout 360 \
+  --bytes 5120 20480 32768 32784 81920 131072
+```
+
+Startup should report `blocks=0` and `regions=[(32768, 4), (131072, 16)]`;
+the probe's `POLICY` includes each size's selected region. A model profile
+should contain `<4,1,true>` / `<4,4,true>` for small messages and
+`<16,4,true>` for the larger messages within the default cap. The registered
+GPU test also switches geometry repeatedly inside one graph, as well as
+between graphs with delayed ranks and odd collective counts, for both flag
+and tagged protocols. These auto-mode GPU checks and model timings still need
+to run on the target GPUs.
+
+Local validation passed six CPU topology/layout/selection checks, including
+every 16-byte-aligned size through 128 KiB and separate flag/counter ranges
+for both protocols. Because this environment lacks PyTorch, only the test
+harness base class was replaced with unittest's base; production utility
+functions and CI registration were loaded from their source files. A further
+84 host integration cases ran the real communicator constructor, environment
+descriptors and kernel Python wrapper with CUDA/JIT/IPC boundaries stubbed:
+fixed/auto geometry, both protocols, cache on/off, all three pointer offsets,
+capacity arguments and initialization-time module preloading were checked.
+Python lint/formatting and registered-test validation passed. These checks do
+not execute CUDA or establish the auto-mode performance.

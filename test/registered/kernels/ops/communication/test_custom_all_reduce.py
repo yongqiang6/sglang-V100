@@ -331,6 +331,9 @@ def test_custom_all_reduce_eager_plan_follows_config() -> None:
         (1, True, True, False),
         (4, True, True, True),
         (1, True, True, True),
+        (0, True, True, False),
+        (0, False, False, False),
+        (0, True, True, True),
     ],
 )
 @torch.inference_mode()
@@ -360,7 +363,7 @@ def test_ring4_neighbor_only_graph_switching(
         pytest.skip("Ring4 requires a local NVLink cycle")
     captures = []
     try:
-        tile_bytes = num_blocks * 128 * 16
+        tile_bytes = (num_blocks or 4) * 128 * 16
         shapes = [
             (16, 1),
             (tile_bytes - 16, 1),
@@ -390,6 +393,22 @@ def test_ring4_neighbor_only_graph_switching(
                 # the same collective at different times during replay.
                 torch.cuda._sleep(20000 * ((comm.rank + len(captures)) % 4))
                 outputs = [comm.custom_all_reduce(inp) for _ in range(calls)]
+            captures.append((graph, inp, outputs))
+
+        if num_blocks == 0:
+            # A single graph also switches between independent CTA geometries.
+            # Both lanes keep their own epoch parity across this and the graphs
+            # above; input views alias, while all peer inboxes must be disjoint.
+            inp = torch.full(
+                (131072 // 2,), comm.rank + 1, dtype=torch.float16, device=device
+            )
+            graph = torch.cuda.CUDAGraph()
+            with comm.capture(), torch.cuda.graph(graph):
+                torch.cuda._sleep(20000 * comm.rank)
+                outputs = [
+                    comm.custom_all_reduce(inp[: nbytes // 2])
+                    for nbytes in (16, 32768, 32784, 131072, 81920, 20480, 32768)
+                ]
             captures.append((graph, inp, outputs))
 
         patterns = [
@@ -432,7 +451,7 @@ def test_ring4_neighbor_only_graph_switching(
             torch.cuda.synchronize()
             for output in outputs:
                 torch.testing.assert_close(
-                    output, reference.half(), rtol=1e-3, atol=1e-5
+                    output, reference[: output.numel()].half(), rtol=1e-3, atol=1e-5
                 )
         assert not comm.should_custom_ar(
             torch.empty(128 * 1024 // 2 + 8, dtype=torch.float16, device=device)

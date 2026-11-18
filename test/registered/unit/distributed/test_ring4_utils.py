@@ -5,6 +5,8 @@ import unittest
 
 from sglang.srt.distributed.device_communicators.ring4_utils import (
     ring4_partners,
+    ring4_region_for_bytes,
+    ring4_workspace_regions,
     ring4_workspace_size,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -50,6 +52,59 @@ class TestRing4Topology(CustomTestCase):
         for cap in (0, -16, 15, 17, 16 * 1024 * 1024 + 16):
             with self.assertRaises(ValueError):
                 ring4_workspace_size(cap)
+
+    def test_auto_geometry_covers_register_capacity_and_keeps_small_messages_small(
+        self,
+    ):
+        """One and several requests must not force each other onto slow geometry."""
+        regions = ring4_workspace_regions(128 * 1024, num_blocks=0)
+        for nbytes in range(16, 128 * 1024 + 1, 16):
+            region = ring4_region_for_bytes(regions, nbytes)
+            self.assertEqual(region.num_blocks, 4 if nbytes <= 32 * 1024 else 16)
+            self.assertLessEqual(nbytes, region.num_blocks * 128 * 16 * 4)
+            self.assertLessEqual(nbytes, region.max_bytes)
+        for nbytes in (0, -16, 128 * 1024 + 16):
+            with self.assertRaises(ValueError):
+                ring4_region_for_bytes(regions, nbytes)
+
+    def test_auto_regions_do_not_alias_payloads_flags_or_counters(self):
+        """Changing CTA ownership cannot reuse another geometry's in-flight inbox."""
+        for tagged in (False, True):
+            for cap in (16, 32768, 32784, 131072, 16 * 1024 * 1024):
+                regions = ring4_workspace_regions(cap, 0, tagged)
+                previous_end = 0
+                for region in regions:
+                    self.assertEqual(region.offset % 128, 0)
+                    self.assertGreaterEqual(region.offset, previous_end)
+                    payload_end = (
+                        region.offset + (12 if tagged else 8) * region.max_bytes
+                    )
+                    counter_bytes = 8 if tagged else 4
+                    counter_end = region.offset + region.size_bytes
+                    counter_begin = counter_end - region.num_blocks * counter_bytes
+                    flags_begin = counter_begin - 4 * region.num_blocks * 128
+                    self.assertEqual(flags_begin % 128, 0)
+                    self.assertGreaterEqual(flags_begin, payload_end)
+                    self.assertLess(flags_begin, payload_end + 128)
+                    previous_end = counter_end
+                # A small communicator must not allocate or precompile a large lane.
+                self.assertEqual(len(regions), 1 if cap <= 32768 else 2)
+                self.assertEqual(ring4_region_for_bytes(regions, cap).max_bytes, cap)
+
+    def test_fixed_geometry_preserves_the_existing_workspace_layout(self):
+        """The auto sentinel must leave explicit CTA overrides and offsets intact."""
+        for blocks in range(1, 17):
+            for tagged in (False, True):
+                (region,) = ring4_workspace_regions(131072, blocks, tagged)
+                self.assertEqual(region.offset, 0)
+                self.assertEqual(region.num_blocks, blocks)
+                self.assertEqual(region.max_bytes, 131072)
+                self.assertEqual(
+                    region.size_bytes, ring4_workspace_size(131072, blocks, tagged)
+                )
+        for blocks in (-1, 17):
+            with self.assertRaises(ValueError):
+                ring4_workspace_regions(131072, blocks)
 
 
 if __name__ == "__main__":
