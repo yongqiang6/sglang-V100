@@ -1287,6 +1287,8 @@ class Envs:
     # Measured on V100 at 16 rows: 17 us per GEMM. 65 keeps every batch on the
     # row kernels.
     SGLANG_SM70_HC_MIX_GEMM_MIN_ROWS = EnvInt(8)
+    # Fuse sigmoid, multiplication and the four-way mean after the HC up GEMM.
+    SGLANG_SM70_HC_MIX_FUSED_EPILOGUE = EnvBool(False)
     # Greedy TP decoding exchanges one top-1 candidate per rank instead of the
     # vocabulary logits (eager steps only; see layers/greedy_tp_top1.py).
     SGLANG_V100_GREEDY_TP_TOP1 = EnvBool(False)

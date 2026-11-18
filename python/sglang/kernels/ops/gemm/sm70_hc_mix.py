@@ -66,7 +66,19 @@ def hc_mix_gemm(
     """
     rows = x.shape[0]
     activated = F.silu(F.linear(x, weight_down) * (1.0 / HC_COUNT))
-    gate = torch.sigmoid(F.linear(activated, weight_up))
+    gate_logits = F.linear(activated, weight_up)
+    if (
+        envs.SGLANG_SM70_HC_MIX_FUSED_EPILOGUE.get()
+        and 1 <= rows <= MAX_ROWS
+        and gate_logits.shape == x.shape == (rows, _ROW_SIZE)
+        and x.is_cuda
+        and is_aligned_fp16(x, gate_logits)
+        and is_sm70(x.device)
+    ):
+        from sglang.kernels.ops.elementwise.hc_mix_epilogue import hc_mix_epilogue
+
+        return hc_mix_epilogue(gate_logits, x)
+    gate = torch.sigmoid(gate_logits)
     # weight_up's rows are stream-major, as x is.
     return (
         gate.view(rows, HC_COUNT, HIDDEN_SIZE) * x.view(rows, HC_COUNT, HIDDEN_SIZE)
