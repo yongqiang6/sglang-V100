@@ -2,9 +2,11 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
+from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QSAMTPSharedSparseIndices,
     QwenSparseAttnBackend,
@@ -79,6 +81,22 @@ class TestQSABackportCPU(CustomTestCase):
         backend = QwenSparseAttnBackend(runner)
 
         self.assertEqual(backend.max_context_len, row_width)
+
+    def test_apply_rope_does_not_size_rope_cache(self):
+        class Sized(Exception):
+            pass
+
+        rotary_emb = SimpleNamespace(
+            _ensure_cos_sin_cache_length=Mock(),
+            get_cos_sin_with_position=Mock(side_effect=Sized),
+        )
+        with self.assertRaises(Sized):
+            QSAIndexer.apply_rope(
+                SimpleNamespace(rotary_emb=rotary_emb),
+                torch.arange(4),
+                torch.zeros(4, 1, 4),
+            )
+        rotary_emb._ensure_cos_sin_cache_length.assert_not_called()
 
 
 if __name__ == "__main__":
