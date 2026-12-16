@@ -96,6 +96,17 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     defer_block_expansion: bool = False
     # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
     prefill_sequence_lengths_cpu: Optional[Tuple[int, ...]] = None
+    # Host copies of per-forward device values (sequence lengths, maximum
+    # position), read once per forward instead of once per QSA layer; each
+    # read is a device-to-host sync that drains the prefill launch queue.
+    host_values: dict = msgspec.field(default_factory=dict)
+
+    def host_value(self, key, compute):
+        value = self.host_values.get(key)
+        if value is None:
+            value = compute()
+            self.host_values[key] = value
+        return value
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)
@@ -160,7 +171,9 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         sequence_lengths = self.sequence_lengths.to(torch.int32)
         sequence_lengths_list = self.prefill_sequence_lengths_cpu
         if sequence_lengths_list is None:
-            sequence_lengths_list = sequence_lengths.tolist()
+            sequence_lengths_list = self.host_value(
+                "sequence_lengths", sequence_lengths.tolist
+            )
         complete_blocks = [int(length) // ratio for length in sequence_lengths_list]
         if query_sequence_ids is None:
             query_sequence_ids = self.token_to_batch_idx

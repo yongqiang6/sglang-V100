@@ -302,6 +302,13 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # Split the QSA indexer prefill scorer's key range across CTAs so long
+    # contexts fill the GPU. Bitwise-identical logits; False restores one CTA
+    # per 32-row block.
+    SGLANG_ENABLE_QSA_MQA_KEY_SPLIT = EnvBool(True)
+    # Score QSA indexer prefill rows on one attention-TP rank each and exchange
+    # the selected block ids. The indexer is replicated, so results are exact.
+    SGLANG_ENABLE_QSA_PREFILL_TP_SPLIT = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
@@ -698,6 +705,12 @@ class Envs:
     # tokens, so a prefill batch runs exactly chunked_prefill_size and the dense
     # GEMMs get an aligned M. gfx95 only; see PrefillAdder.exact_chunk_fill.
     SGLANG_EXACT_CHUNK_FILL = EnvBool(True)
+    # When a request's final prefill chunk is longer than this many tokens and
+    # crosses a multiple of it, end that chunk on the boundary first. Hybrid
+    # recurrent models only checkpoint state at chunk ends, so this keeps the
+    # prefix-cache hit granularity of smaller chunks with larger chunk sizes.
+    # 0 disables.
+    SGLANG_CHUNKED_PREFILL_CACHE_ALIGN = EnvInt(0)
 
     # ===================================================================
     # Scheduler polling, timeouts, and output

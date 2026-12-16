@@ -12,6 +12,13 @@ from sglang.kernels.ops.moe import sm70_nvfp4_moe_decode as sm70
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.graph_metadata import _sm70_graph_page_tiles
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+from sglang.srt.layers.attention.qsa import mqa as qsa_mqa
+from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_mod
+from sglang.srt.layers.attention.qsa.metadata import QSAIndexerMetadata
+from sglang.srt.managers.schedule_policy import (
+    PrefillAdder,
+    _cache_aligned_final_chunk,
+)
 from sglang.srt.models.qwen3_5 import Qwen3_5AttentionDecoderLayer
 from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -262,6 +269,316 @@ class TestV100Backport52996CPU(CustomTestCase):
         self.assertIn(f"constexpr int kMaxTokens = {sm70.MAX_TOKENS};", source)
         self.assertIn("constexpr int kMaxRoutes = kMaxTokens * kTopK;", source)
         self.assertIn('m.def("decode_legacy"', source)
+
+
+class TestV100Backport28749CPU(CustomTestCase):
+    def test_cache_aligned_final_chunk_boundaries(self):
+        self.assertEqual(_cache_aligned_final_chunk(28672, 3000), 3000)
+        with envs.SGLANG_CHUNKED_PREFILL_CACHE_ALIGN.override(2048):
+            # 28672 + 3000 crosses 30720: run up to the boundary, tail next step.
+            self.assertEqual(_cache_aligned_final_chunk(28672, 3000), 2048)
+            # A 3.5K prompt from scratch matches what 2K chunks would checkpoint.
+            self.assertEqual(_cache_aligned_final_chunk(0, 3500), 2048)
+            # Ends exactly on a boundary; short extends are never split.
+            self.assertEqual(_cache_aligned_final_chunk(0, 4096), 4096)
+            self.assertEqual(_cache_aligned_final_chunk(4096, 4096), 4096)
+            self.assertEqual(_cache_aligned_final_chunk(30700, 100), 100)
+            self.assertEqual(_cache_aligned_final_chunk(30000, 2048), 2048)
+
+    def _select_prefill_adder(self, rem_chunk_tokens=4096):
+        adder = object.__new__(PrefillAdder)
+        adder.page_size = 64
+        adder.exact_chunk_fill = False
+        adder.rem_chunk_tokens = rem_chunk_tokens
+        adder.rem_input_tokens = 100000
+        adder.can_run_list = []
+        adder.dllm_config = None
+        adder._replay_len = lambda req, prefix_len: 0
+        adder._check_prefill_budget = lambda req, **kwargs: (
+            True,
+            kwargs["chunk_limit"],
+        )
+        adder._check_prefill_tile_budget = lambda tokens: None
+        return adder
+
+    def _prefill_req(self, prefix_len, extend_len):
+        return SimpleNamespace(
+            prefix_len=prefix_len,
+            full_untruncated_fill_ids=list(range(prefix_len + extend_len)),
+            sampling_params=SimpleNamespace(max_new_tokens=8),
+        )
+
+    def test_cache_align_admission_cuts_fitting_request_only_when_chunking(self):
+        adder = self._select_prefill_adder()
+        req = self._prefill_req(28672, 3000)
+        with envs.SGLANG_CHUNKED_PREFILL_CACHE_ALIGN.override(2048):
+            admission = adder._select_prefill_admission(
+                req,
+                total_tokens=4000,
+                host_hit_length=0,
+                swa_host_hit_length=0,
+                truncation_align_size=None,
+            )
+        self.assertTrue(admission.is_chunked)
+        self.assertEqual(admission.extend_len, 2048)
+        self.assertEqual(admission.max_new_tokens, 0)
+
+        with envs.SGLANG_CHUNKED_PREFILL_CACHE_ALIGN.override(0):
+            admission = adder._select_prefill_admission(
+                req,
+                total_tokens=4000,
+                host_hit_length=0,
+                swa_host_hit_length=0,
+                truncation_align_size=None,
+            )
+        self.assertFalse(admission.is_chunked)
+        self.assertEqual(admission.extend_len, 3000)
+        self.assertEqual(admission.max_new_tokens, 8)
+
+        no_chunk_adder = self._select_prefill_adder(rem_chunk_tokens=None)
+        with envs.SGLANG_CHUNKED_PREFILL_CACHE_ALIGN.override(2048):
+            admission = no_chunk_adder._select_prefill_admission(
+                req,
+                total_tokens=4000,
+                host_hit_length=0,
+                swa_host_hit_length=0,
+                truncation_align_size=None,
+            )
+        self.assertFalse(admission.is_chunked)
+        self.assertEqual(admission.extend_len, 3000)
+
+    def test_cache_align_continuation_chunk_cuts_on_boundary(self):
+        adder = object.__new__(PrefillAdder)
+        adder.dllm_config = None
+        adder.rem_chunk_tokens = 4096
+        adder.kv_shard_granule = 0
+        adder.prefill_delayer_single_pass = None
+        adder.chunked_req_limit = None
+        adder.can_run_list = []
+        adder.mamba_chunk_grid = 1
+        adder.kv_shard_scratch_spec = None
+        adder.memory_budget = SimpleNamespace(
+            available_chunk_tokens=lambda limit: limit,
+            fit_chunk=lambda **kwargs: kwargs["chunk_limit"],
+            can_allocate_prefill=lambda **kwargs: True,
+            state_slot_cost=0,
+        )
+        adder._request_slot_reserve_for_req = (
+            lambda req, extend_input_len=None: 0
+        )
+        budget_calls = []
+        adder._update_prefill_budget = lambda *args, **kwargs: budget_calls.append(
+            (args, kwargs)
+        )
+
+        class ReqLike(SimpleNamespace):
+            @property
+            def extend_len(self):
+                return self.extend_end - self.prefix_len
+
+        def req():
+            return ReqLike(
+                prefix_len=28672,
+                full_untruncated_fill_ids=list(range(28672 + 3000)),
+                sampling_params=SimpleNamespace(max_new_tokens=10),
+                output_ids=[],
+                retracted_stain=False,
+                extend_end=None,
+            )
+
+        with envs.SGLANG_CHUNKED_PREFILL_CACHE_ALIGN.override(2048):
+            r = req()
+            self.assertIs(adder.add_chunked_req(r), r)
+            self.assertEqual(r.extend_end, 28672 + 2048)
+            self.assertEqual(budget_calls[-1][0][1], 2048)
+            self.assertEqual(budget_calls[-1][0][2], 0)
+
+        with envs.SGLANG_CHUNKED_PREFILL_CACHE_ALIGN.override(0):
+            r = req()
+            self.assertIsNone(adder.add_chunked_req(r))
+            self.assertEqual(r.extend_end, 28672 + 3000)
+            self.assertEqual(budget_calls[-1][0][1], 3000)
+            self.assertEqual(budget_calls[-1][0][2], 10)
+
+    def test_mqa_prefill_key_split_count_and_env_gate(self):
+        device = torch.device("cpu")
+        with patch.object(qsa_mqa, "_num_sms", return_value=80):
+            with envs.SGLANG_ENABLE_QSA_MQA_KEY_SPLIT.override(False):
+                self.assertEqual(qsa_mqa._qsa_mqa_split_count(16, 6000, device), 1)
+                self.assertEqual(
+                    qsa_mqa._prefill_key_splits(16, 6000, 64, device), 1
+                )
+            with envs.SGLANG_ENABLE_QSA_MQA_KEY_SPLIT.override(True):
+                self.assertEqual(qsa_mqa._qsa_mqa_split_count(16, 6000, device), 10)
+                self.assertEqual(qsa_mqa._qsa_mqa_split_count(1, 512, device), 1)
+                self.assertEqual(
+                    qsa_mqa._qsa_mqa_split_count(4096, 6000, device), 1
+                )
+                self.assertEqual(
+                    qsa_mqa._prefill_key_splits(16, 6000, 64, device), 16
+                )
+                with patch.dict(qsa_mqa._qsa_mqa_split_shapes, {}, clear=True):
+                    shape = qsa_mqa._qsa_mqa_split_shape(16, 6000, device)
+                    self.assertEqual(tuple(shape.shape), (10,))
+                    self.assertEqual(shape.dtype, torch.int32)
+                    self.assertIs(
+                        qsa_mqa._qsa_mqa_split_shape(16, 6000, device), shape
+                    )
+
+    def test_qsa_prefill_split_group_thresholds_and_env(self):
+        fake_group = SimpleNamespace(world_size=2, rank_in_group=0)
+        single = SimpleNamespace(world_size=1, rank_in_group=0)
+        with patch(
+            "sglang.srt.distributed.parallel_state.get_attn_tp_group",
+            return_value=fake_group,
+        ):
+            with envs.SGLANG_ENABLE_QSA_PREFILL_TP_SPLIT.override(True):
+                self.assertIsNone(qsa_indexer_mod._qsa_prefill_split_group(1023, 8192))
+                self.assertIsNone(qsa_indexer_mod._qsa_prefill_split_group(1024, 8191))
+                self.assertIs(
+                    qsa_indexer_mod._qsa_prefill_split_group(1024, 8192), fake_group
+                )
+            with envs.SGLANG_ENABLE_QSA_PREFILL_TP_SPLIT.override(False):
+                self.assertIsNone(
+                    qsa_indexer_mod._qsa_prefill_split_group(2048, 16384)
+                )
+        with patch(
+            "sglang.srt.distributed.parallel_state.get_attn_tp_group",
+            return_value=single,
+        ):
+            with envs.SGLANG_ENABLE_QSA_PREFILL_TP_SPLIT.override(True):
+                self.assertIsNone(
+                    qsa_indexer_mod._qsa_prefill_split_group(2048, 16384)
+                )
+
+    def test_qsa_select_prefill_tokens_tp_split_scores_local_rows(self):
+        class FakeQ:
+            def __init__(self, rows, heads=4, head_dim=8):
+                self.shape = (rows, heads, head_dim)
+                self.device = torch.device("cpu")
+                self.is_cuda = True
+
+            def __getitem__(self, index):
+                start, stop, _ = index.indices(self.shape[0])
+                return FakeQ(stop - start, self.shape[1], self.shape[2])
+
+        class FakeGroup:
+            world_size = 2
+            rank_in_group = 0
+
+            def __init__(self):
+                self.gather_shape = None
+
+            def all_gather(self, local, dim=0):
+                self.gather_shape = tuple(local.shape)
+                return torch.cat([local, local + 1000], dim=dim)
+
+        layer = QSAIndexer.__new__(QSAIndexer)
+        layer.__dict__.update(block_topk=4, token_topk=8, compress_ratio=4)
+        rows, keys = 1024, 8192
+        q = FakeQ(rows)
+        compressed_keys = torch.empty(keys, 1, 8)
+        row_starts = torch.zeros(rows, dtype=torch.int32)
+        row_ends = torch.zeros(rows, dtype=torch.int32)
+        positions = torch.zeros(rows, dtype=torch.long)
+        seqlens = torch.zeros(rows, dtype=torch.int32)
+        group = FakeGroup()
+        calls = []
+
+        def fake_prefill(q_chunk, k, starts, ends):
+            calls.append(tuple(q_chunk.shape))
+            return torch.zeros((q_chunk.shape[0], k.shape[0]))
+
+        def fake_topk(logits, starts, ends, topk):
+            return (
+                torch.arange(topk, dtype=torch.int32)
+                .unsqueeze(0)
+                .expand(logits.shape[0], topk)
+                .clone()
+            )
+
+        def fake_expand(block_indices, positions, seqlens, *, compress_ratio, token_topk):
+            out = torch.zeros(
+                (block_indices.shape[0], token_topk + compress_ratio - 1),
+                dtype=torch.int32,
+            )
+            out[:, : block_indices.shape[1]] = block_indices
+            return out
+
+        with (
+            patch.object(
+                qsa_indexer_mod, "_qsa_prefill_split_group", return_value=group
+            ),
+            patch.object(qsa_indexer_mod, "qsa_mqa_prefill", side_effect=fake_prefill),
+            patch.object(qsa_indexer_mod, "qsa_fast_topk", side_effect=fake_topk),
+            patch.object(
+                qsa_indexer_mod, "expand_qsa_block_indices", side_effect=fake_expand
+            ),
+        ):
+            output = layer.select_prefill_tokens(
+                q, compressed_keys, row_starts, row_ends, positions, seqlens
+            )
+        self.assertEqual(calls, [(512, 4, 8)])
+        self.assertEqual(group.gather_shape, (512, 4))
+        self.assertEqual(output.shape, (rows, 11))
+        self.assertEqual(output[0, :4].tolist(), [0, 1, 2, 3])
+        self.assertEqual(output[512, :4].tolist(), [1000, 1001, 1002, 1003])
+        self.assertEqual(output[1023, :4].tolist(), [1000, 1001, 1002, 1003])
+
+        # CP passes allow_tp_split=False: no cross-rank exchange happens.
+        group_calls = []
+        with (
+            patch.object(
+                qsa_indexer_mod,
+                "_qsa_prefill_split_group",
+                side_effect=lambda *args: group_calls.append(args) or group,
+            ),
+            patch.object(qsa_indexer_mod, "qsa_mqa_prefill", side_effect=fake_prefill),
+            patch.object(qsa_indexer_mod, "qsa_fast_topk", side_effect=fake_topk),
+            patch.object(
+                qsa_indexer_mod, "expand_qsa_block_indices", side_effect=fake_expand
+            ),
+        ):
+            layer.select_prefill_tokens(
+                q,
+                compressed_keys,
+                row_starts,
+                row_ends,
+                positions,
+                seqlens,
+                allow_tp_split=False,
+            )
+        self.assertEqual(group_calls, [])
+
+    def test_qsa_metadata_caches_prefill_sequence_lengths_once(self):
+        metadata = QSAIndexerMetadata(
+            sequence_lengths=torch.tensor([4, 8], dtype=torch.int32),
+            token_to_batch_idx=torch.tensor([0, 1], dtype=torch.int32),
+            token_slot_table=torch.zeros((2, 4), dtype=torch.int32),
+            out_cache_loc=torch.zeros(2, dtype=torch.int64),
+            token_to_kv_pool=SimpleNamespace(
+                get_qsa_compressed_k_buffer=lambda layer_id: torch.empty(0)
+            ),
+            compress_ratio=4,
+            block_topk=512,
+        )
+        with patch(
+            "sglang.srt.layers.attention.qsa.metadata.gather_qsa_compressed_keys",
+            return_value=torch.zeros((3, 1, 4)),
+        ):
+            metadata.get_prefill_mqa_inputs(
+                0, torch.tensor([1, 5], dtype=torch.int32)
+            )
+        self.assertEqual(metadata.host_values["sequence_lengths"], [4, 8])
+
+        calls = []
+        self.assertEqual(
+            metadata.host_value("other", lambda: calls.append(1) or 7), 7
+        )
+        self.assertEqual(
+            metadata.host_value("other", lambda: calls.append(2) or 9), 7
+        )
+        self.assertEqual(calls, [1])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 import torch
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -50,6 +51,29 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
+
+
+# Split prefill selection across attention-TP ranks only once scoring clearly
+# outweighs the exchange: the all-gather is a cross-rank sync point, and below
+# ~32K context (8192 compressed keys) the key-split scorer is already cheap.
+_QSA_PREFILL_SPLIT_MIN_KEYS = 8192
+_QSA_PREFILL_SPLIT_MIN_ROWS = 1024
+
+
+def _qsa_prefill_split_group(rows: int, keys: int):
+    if keys < _QSA_PREFILL_SPLIT_MIN_KEYS or rows < _QSA_PREFILL_SPLIT_MIN_ROWS:
+        return None
+    if not envs.SGLANG_ENABLE_QSA_PREFILL_TP_SPLIT.get():
+        return None
+    from sglang.srt.distributed.parallel_state import get_attn_tp_group
+
+    group = get_attn_tp_group()
+    return group if group.world_size > 1 else None
+
+
+def _qsa_prefill_expand_chunk_size(rows: int) -> int:
+    # Bound expand_qsa_block_indices temporaries like the scoring chunks do.
+    return min(rows, 2048)
 
 
 class QSAIndexer(MultiPlatformOp):
@@ -442,6 +466,78 @@ class QSAIndexer(MultiPlatformOp):
         )
         return torch.cat([rotated, tensor[..., rotary_dim:]], dim=-1)
 
+    def _score_prefill_chunk(
+        self,
+        q: torch.Tensor,
+        compressed_keys: torch.Tensor,
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        *,
+        relative: bool,
+        max_row_keys: Optional[int],
+    ) -> torch.Tensor:
+        if compressed_keys.shape[0] == 0:
+            return torch.full(
+                (q.shape[0], self.block_topk),
+                -1,
+                dtype=torch.int32,
+                device=q.device,
+            )
+        if relative:
+            chunk_lengths = row_ends - row_starts
+            logits = qsa_mqa_prefill_relative(
+                q,
+                compressed_keys,
+                row_starts,
+                row_ends,
+                max_row_keys,
+            )
+            return qsa_fast_topk(
+                logits,
+                torch.zeros_like(row_starts),
+                chunk_lengths,
+                topk=self.block_topk,
+            )
+        logits = qsa_mqa_prefill(q, compressed_keys, row_starts, row_ends)
+        return qsa_fast_topk(
+            logits, row_starts, row_ends, topk=self.block_topk
+        )
+
+    def _prefill_block_indices(
+        self,
+        q: torch.Tensor,
+        compressed_keys: torch.Tensor,
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        max_row_keys: Optional[int] = None,
+    ) -> torch.Tensor:
+        rows = q.shape[0]
+        out = torch.empty(
+            (rows, self.block_topk), dtype=torch.int32, device=q.device
+        )
+        if rows == 0:
+            return out
+        relative = (
+            max_row_keys is not None and max_row_keys > 0 and q.is_cuda and HAS_TILELANG
+        )
+        row_chunk_size = _qsa_prefill_row_chunk_size(
+            rows,
+            max_row_keys if relative else compressed_keys.shape[0],
+            q.shape[1],
+        )
+        for row_start in range(0, rows, row_chunk_size):
+            row_end = min(row_start + row_chunk_size, rows)
+            chunk_slice = slice(row_start, row_end)
+            out[chunk_slice] = self._score_prefill_chunk(
+                q[chunk_slice],
+                compressed_keys,
+                row_starts[chunk_slice],
+                row_ends[chunk_slice],
+                relative=relative,
+                max_row_keys=max_row_keys,
+            )
+        return out
+
     def select_prefill_tokens(
         self,
         q: torch.Tensor,
@@ -451,6 +547,7 @@ class QSAIndexer(MultiPlatformOp):
         query_positions: torch.Tensor,
         sequence_lengths_for_rows: torch.Tensor,
         max_row_keys: Optional[int] = None,
+        allow_tp_split: bool = True,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
 
@@ -470,6 +567,47 @@ class QSAIndexer(MultiPlatformOp):
         if rows == 0:
             return output
 
+        tp_group = (
+            _qsa_prefill_split_group(rows, compressed_keys.shape[0])
+            if q.is_cuda and allow_tp_split
+            else None
+        )
+        if tp_group is not None:
+            # The indexer is replicated, so each rank scores a contiguous share
+            # of the rows and the ranks exchange block ids. Every row's scores
+            # and top-k are computed exactly as on one rank.
+            world, rank = tp_group.world_size, tp_group.rank_in_group
+            per_rank = -(-rows // world)
+            lo = min(rows, rank * per_rank)
+            hi = min(rows, lo + per_rank)
+            local = torch.full(
+                (per_rank, self.block_topk), -1, dtype=torch.int32, device=q.device
+            )
+            if hi > lo:
+                local[: hi - lo] = self._prefill_block_indices(
+                    q[lo:hi],
+                    compressed_keys,
+                    row_starts[lo:hi],
+                    row_ends[lo:hi],
+                    max_row_keys=max_row_keys,
+                )
+            block_indices = tp_group.all_gather(local, dim=0)[:rows]
+            del local
+            row_chunk_size = _qsa_prefill_expand_chunk_size(rows)
+            for row_start in range(0, rows, row_chunk_size):
+                row_end = min(row_start + row_chunk_size, rows)
+                chunk_slice = slice(row_start, row_end)
+                output[chunk_slice].copy_(
+                    expand_qsa_block_indices(
+                        block_indices[chunk_slice],
+                        query_positions[chunk_slice],
+                        sequence_lengths_for_rows[chunk_slice],
+                        compress_ratio=self.compress_ratio,
+                        token_topk=self.token_topk,
+                    )
+                )
+            return output
+
         relative = (
             max_row_keys is not None and max_row_keys > 0 and q.is_cuda and HAS_TILELANG
         )
@@ -481,43 +619,14 @@ class QSAIndexer(MultiPlatformOp):
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
-            if compressed_keys.shape[0] == 0:
-                block_indices = torch.full(
-                    (row_end - row_start, self.block_topk),
-                    -1,
-                    dtype=torch.int32,
-                    device=q.device,
-                )
-                logits = None
-            elif relative:
-                chunk_starts = row_starts[chunk_slice]
-                chunk_lengths = row_ends[chunk_slice] - chunk_starts
-                logits = qsa_mqa_prefill_relative(
-                    q[chunk_slice],
-                    compressed_keys,
-                    chunk_starts,
-                    row_ends[chunk_slice],
-                    max_row_keys,
-                )
-                block_indices = qsa_fast_topk(
-                    logits,
-                    torch.zeros_like(chunk_starts),
-                    chunk_lengths,
-                    topk=self.block_topk,
-                )
-            else:
-                logits = qsa_mqa_prefill(
-                    q[chunk_slice],
-                    compressed_keys,
-                    row_starts[chunk_slice],
-                    row_ends[chunk_slice],
-                )
-                block_indices = qsa_fast_topk(
-                    logits,
-                    row_starts[chunk_slice],
-                    row_ends[chunk_slice],
-                    topk=self.block_topk,
-                )
+            block_indices = self._score_prefill_chunk(
+                q[chunk_slice],
+                compressed_keys,
+                row_starts[chunk_slice],
+                row_ends[chunk_slice],
+                relative=relative,
+                max_row_keys=max_row_keys,
+            )
             selected = expand_qsa_block_indices(
                 block_indices,
                 query_positions[chunk_slice],
@@ -526,7 +635,7 @@ class QSAIndexer(MultiPlatformOp):
                 token_topk=self.token_topk,
             )
             output[chunk_slice].copy_(selected)
-            del logits, block_indices, selected
+            del block_indices, selected
         return output
 
     def select_decode_tokens(
@@ -668,6 +777,7 @@ class QSAIndexer(MultiPlatformOp):
             max_row_keys=indexer_metadata.prefill_max_row_keys(
                 getattr(forward_batch, "seq_lens_cpu", None)
             ),
+            allow_tp_split=False,
         )
 
     def _decode_query_heads(self, device: torch.device) -> int:

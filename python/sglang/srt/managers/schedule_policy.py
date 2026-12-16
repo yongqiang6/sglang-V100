@@ -579,6 +579,23 @@ class AddReqResult(Enum):
     OTHER = auto()  # Other reasons to stop adding requests
 
 
+def _cache_aligned_final_chunk(prefix_len: int, extend_len: int) -> int:
+    """Length of a final prefill chunk after SGLANG_CHUNKED_PREFILL_CACHE_ALIGN.
+
+    A final chunk longer than the alignment that crosses one of its multiples
+    ends there, leaving the tail for the next step. Returns extend_len when no
+    cut applies.
+    """
+
+    align = envs.SGLANG_CHUNKED_PREFILL_CACHE_ALIGN.get()
+    if align <= 0 or extend_len <= align:
+        return extend_len
+    boundary = (prefix_len + extend_len) // align * align
+    if prefix_len < boundary < prefix_len + extend_len:
+        return boundary - prefix_len
+    return extend_len
+
+
 @dataclass(frozen=True, slots=True)
 class _PrefillAdmission:
     prefix_len: int
@@ -1167,6 +1184,10 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return req
+        if self.dllm_config is None and cand_extend_input_len <= _rem_tokens:
+            _rem_tokens = _cache_aligned_final_chunk(
+                req.prefix_len, cand_extend_input_len
+            )
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
@@ -1681,6 +1702,27 @@ class PrefillAdder:
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len
+        elif self.dllm_config is None and chunk_tokens_limit is not None:
+            aligned_len = _cache_aligned_final_chunk(prefix_len, extend_len)
+            if aligned_len < extend_len:
+                if (
+                    has_chunked_req
+                    and get_schedule().schedule_policy == "shortest-prefill-first"
+                ):
+                    # Only one unfinished chunked request can be tracked.
+                    return AddReqResult.OTHER
+                extend_len = aligned_len
+                if truncation_align_size is not None:
+                    extend_len = (
+                        extend_len // truncation_align_size * truncation_align_size
+                    )
+                end = (prefix_len + extend_len) // self.page_size * self.page_size
+                extend_len = end - prefix_len
+                if extend_len <= 0:
+                    return AddReqResult.OTHER
+                is_chunked = True
+                max_new_tokens = 0
+                tile_tokens = extend_len
 
         if (verdict := self._check_prefill_tile_budget(tile_tokens)) is not None:
             return verdict
