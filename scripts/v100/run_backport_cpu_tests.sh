@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the CPU regression suite for the upstream backports on this branch.
+# Run the CPU regression suite for the backports on this branch.
 #
 # Usage:
 #   PYTHON=/path/to/python bash scripts/v100/run_backport_cpu_tests.sh
@@ -26,6 +26,9 @@ tests=(
     "test/registered/unit/sampling/test_sampling_metadata_staging.py"
     "test/registered/unit/managers/test_schedule_batch_prepare_for_decode.py"
     "test/registered/unit/model_executor/test_prefill_cuda_graph_runner.py"
+    "test/registered/unit/layers/test_v100_branch_backport_cpu.py"
+    "test/registered/unit/layers/test_sm70_decode_fusions.py"
+    "test/registered/unit/layers/quantization/test_sm70_marlin_v100.py"
 )
 
 if ! "$python_bin" -c "import torch" >/dev/null 2>&1; then
