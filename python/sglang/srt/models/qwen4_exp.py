@@ -1848,6 +1848,7 @@ class Qwen4ExpAttentionDecoderLayer(
             is_nextn,
             build_stages=False,
         )
+        self._is_nextn = is_nextn
         from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
@@ -1961,6 +1962,15 @@ class Qwen4ExpAttentionDecoderLayer(
             )
         return topk_indices
 
+    def _apply_qk_norm(
+        self, q: torch.Tensor, k: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if not getattr(self, "_qk_norm_on_current_stream", False):
+            return super()._apply_qk_norm(q, k)
+        q_by_head = self.q_norm(q.reshape(-1, self.head_dim))
+        k_by_head = self.k_norm(k.reshape(-1, self.head_dim))
+        return q_by_head.view(q.shape), k_by_head.view(k.shape)
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -1982,11 +1992,21 @@ class Qwen4ExpAttentionDecoderLayer(
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
 
-        q, k, v, gate = self._prepare_qkv_gate(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-        )
+        # While the indexer occupies alt_stream, keep q/k norm and RoPE on the
+        # current stream; queueing k_norm behind the indexer would make the
+        # main stream wait for the whole indexer before its RoPE. Target layers
+        # only: on the MTP draft layer the same reordering changed draft tokens
+        # in serving (and with them the acceptance pattern), so the draft keeps
+        # the parent ordering.
+        self._qk_norm_on_current_stream = overlap_indexer and not self._is_nextn
+        try:
+            q, k, v, gate = self._prepare_qkv_gate(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+        finally:
+            self._qk_norm_on_current_stream = False
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):

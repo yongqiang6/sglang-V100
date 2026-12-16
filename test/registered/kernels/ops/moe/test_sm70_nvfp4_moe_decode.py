@@ -34,7 +34,10 @@ def weights():
 @pytest.mark.parametrize("tokens", [1, 4, 16, 64])
 @pytest.mark.parametrize("scalar_scales", [False, True])
 @torch.inference_mode()
-def test_compact_gate_partials_match_fp32_storage(weights, tokens, scalar_scales):
+def test_fused_and_legacy_decode_match(weights, tokens, scalar_scales):
+    """The fused two-kernel path and the legacy four-kernel paths (FP32 and
+    compact FP16 gate/up partials, vector or scalar scale loads) must agree bit
+    for bit. Compact partials always take the legacy launch."""
     inputs = make_inputs(
         tokens,
         unalign_scales(weights) if scalar_scales else weights,
@@ -46,9 +49,19 @@ def test_compact_gate_partials_match_fp32_storage(weights, tokens, scalar_scales
     class CaptureNative:
         """Observe real native buffers while executing the actual CUDA code."""
 
+        def __init__(self):
+            self.method = None
+            self.args = None
+
         def decode(self, *args):
+            self.method = "decode"
             self.args = args
             native.decode(*args)
+
+        def decode_legacy(self, *args):
+            self.method = "decode_legacy"
+            self.args = args
+            native.decode_legacy(*args)
 
     proxy = CaptureNative()
     captured = []
@@ -56,21 +69,32 @@ def test_compact_gate_partials_match_fp32_storage(weights, tokens, scalar_scales
         for compact in (False, True):
             with envs.SGLANG_V100_NVFP4_MOE_HALF_PARTIALS.override(compact):
                 out = sm70.sm70_nvfp4_moe_decode(*inputs)
-                captured.append((out, proxy.args))
+                captured.append((out, proxy.method, proxy.args))
     torch.cuda.synchronize()
-    (expected, reference), (actual, packed) = captured
-    assert reference[-4].dtype == torch.float32
+    (expected, expected_method, expected_args), (
+        actual,
+        actual_method,
+        packed,
+    ) = captured
+    if scalar_scales:
+        assert expected_method == "decode_legacy"
+        assert expected_args[-4].dtype == torch.float32
+    else:
+        assert expected_method == "decode"
+        num_routes = tokens * sm70.TOP_K
+        assert expected_args[-4].shape == (num_routes, 320)
+        assert expected_args[-4].dtype == torch.float32
+    assert actual_method == "decode_legacy"
     assert packed[-4].dtype == torch.float16
-    assert packed[-4].nbytes * 2 == reference[-4].nbytes
-    valid = ((inputs[7] >= 0) & (inputs[7] < sm70.NUM_EXPERTS)).reshape(-1)
-    torch.testing.assert_close(
-        packed[-4][:, valid].float(), reference[-4][:, valid], rtol=0, atol=0
+    legacy_fp32_numel = (
+        expected_args[-4].numel()
+        if scalar_scales
+        else sm70._GATE_UP_SPLITS * tokens * sm70.TOP_K * 320
     )
-    for observed, baseline in zip(packed[-3:], reference[-3:]):
-        torch.testing.assert_close(observed, baseline, rtol=0, atol=0, equal_nan=True)
+    assert packed[-4].nbytes * 2 == legacy_fp32_numel * 4
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
 
-    # Switching captured graphs must retain the storage dtype and alignment.
+    # Switching captured graphs must retain the dispatch choice and outputs.
     frozen = expected.clone()
     graphs = []
     with patch.object(sm70, "_load_ops", return_value=proxy):
@@ -81,13 +105,15 @@ def test_compact_gate_partials_match_fp32_storage(weights, tokens, scalar_scales
                 torch.cuda.graph(graph),
             ):
                 graph_out = sm70.sm70_nvfp4_moe_decode(*inputs)
-            graphs.append((graph, graph_out, proxy.args[-4]))
-    assert graphs[0][2].dtype == torch.float32
-    assert graphs[1][2].dtype == torch.float16
+            graphs.append((graph, graph_out, proxy.method, proxy.args))
+    assert graphs[0][2] == ("decode_legacy" if scalar_scales else "decode")
+    assert graphs[1][2] == "decode_legacy"
+    assert graphs[1][3][-4].dtype == torch.float16
     for index in (1, 0, 1, 0, 1):
         graphs[index][0].replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(graphs[1][1], frozen, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(graphs[0][1], frozen, rtol=0, atol=0, equal_nan=True)
 
 
 def test_compact_partials_reject_misaligned_output(weights):

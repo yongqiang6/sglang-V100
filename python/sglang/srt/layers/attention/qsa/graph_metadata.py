@@ -155,6 +155,11 @@ def supports_graph_metadata_kernels(pool, device) -> bool:
     return torch.device(device).type == "cuda" and isinstance(pool, QSATokenToKVPool)
 
 
+def _sm70_graph_page_tiles(num_rows: int, max_pages: int) -> int:
+    """SM70 page-table tiles per row, capped at 4096 one-warp CTAs."""
+    return max(1, min(triton.cdiv(max_pages, 128), 4096 // max(num_rows, 1)))
+
+
 def launch_graph_metadata(
     *,
     mode,
@@ -194,7 +199,11 @@ def launch_graph_metadata(
             num_padding,
             num_warps=1,
         )
-    _qsa_graph_row_metadata_kernel[(num_rows, triton.cdiv(max_pages, 128))](
+    if torch.cuda.get_device_capability(req_to_token.device) == (7, 0):
+        page_tiles = _sm70_graph_page_tiles(num_rows, max_pages)
+    else:
+        page_tiles = triton.cdiv(max_pages, 128)
+    _qsa_graph_row_metadata_kernel[(num_rows, page_tiles)](
         row_seq_lens,
         row_req_pool,
         indexer.graph_compressed_lengths,

@@ -81,13 +81,17 @@ def _select_recurrent_launch_config(
         _is_sm70
         and target_verify
         and not is_kda
-        and (n, h, hv, k, v) == (1, 4, 12, 128, 128)
-        and 2 <= cache_steps <= 7
+        and n > 0
+        and (h, hv, k, v) == (4, 12, 128, 128)
+        and (
+            (n == 1 and 2 <= cache_steps <= 7)
+            or (n > 1 and cache_steps in (2, 4))
+        )
     ):
         # Qwen3.6-27B TP4 MTP verify on V100: BV=32 takes 254 registers/thread and
-        # launches 48 CTAs; BV=8 launches 192 with the same per-key reduction.
-        # Measured at two and four steps; five to seven use the same launch.
-        return 8, 1
+        # launches 48 CTAs; narrower tiles expose more CTAs with the same per-key
+        # reduction. Multi-request verify keeps 5-8 requests in one wave.
+        return (8 if n <= 4 else 16), 1
     if _is_sm107 and is_kda and target_verify:
         # KDA spec verify on SM107: the default BV=32 single-warp launch gives
         # heads x 4 CTAs (48 at Kimi-K3 TP8) on a 212-SM part. Each V column

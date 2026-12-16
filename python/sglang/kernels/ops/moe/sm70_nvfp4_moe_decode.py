@@ -44,6 +44,20 @@ def max_tokens() -> int:
     return min(MAX_TOKENS, envs.SGLANG_V100_NVFP4_MOE_DECODE_MAX_TOKENS.get())
 
 
+def _fused_operands_aligned(
+    hidden_states: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scales: torch.Tensor,
+    w2_scales: torch.Tensor,
+) -> bool:
+    """Whether 16/8-byte vector loads are valid for the fused two-kernel path."""
+    return all(
+        t.data_ptr() % 16 == 0
+        for t in (hidden_states, w13, w2, w13_scales)
+    ) and w2_scales.data_ptr() % 8 == 0
+
+
 def sm70_nvfp4_moe_decode_available() -> bool:
     """Whether the kernels are enabled and this is an SM70 GPU."""
     if not envs.SGLANG_V100_NVFP4_MOE_DECODE.get() or not torch.cuda.is_available():
@@ -115,25 +129,38 @@ def sm70_nvfp4_moe_decode(
         raise RuntimeError("SM70 NVFP4 MoE decode extension is unavailable")
     num_routes = hidden_states.shape[0] * TOP_K
     device = hidden_states.device
-    gate_up_partials = torch.empty(
-        (_GATE_UP_SPLITS, num_routes, 2 * INTERMEDIATE_SIZE),
-        # Each split's accumulator is already half2. Compact storage keeps
-        # those exact values; the reduction still adds all 40 splits in FP32.
-        dtype=(
-            torch.float16
-            if envs.SGLANG_V100_NVFP4_MOE_HALF_PARTIALS.get()
-            else torch.float32
-        ),
-        device=device,
+    compact_partials = envs.SGLANG_V100_NVFP4_MOE_HALF_PARTIALS.get()
+    aligned = not compact_partials and _fused_operands_aligned(
+        hidden_states, w13, w2, w13_scales, w2_scales
     )
-    activated = torch.empty(
-        (num_routes, INTERMEDIATE_SIZE), dtype=torch.float16, device=device
-    )
-    down_partials = torch.empty(
-        (num_routes, _DOWN_SPLITS, HIDDEN_SIZE), dtype=torch.float32, device=device
-    )
+    if aligned:
+        # The fused kernels keep split-K partials on chip: gate_up_partials
+        # holds only the per-route gate/up pre-activations.
+        gate_up_partials = torch.empty(
+            (num_routes, 2 * INTERMEDIATE_SIZE),
+            dtype=torch.float32,
+            device=device,
+        )
+        activated = torch.empty((0,), dtype=torch.float16, device=device)
+        down_partials = torch.empty((0,), dtype=torch.float32, device=device)
+    else:
+        gate_up_partials = torch.empty(
+            (_GATE_UP_SPLITS, num_routes, 2 * INTERMEDIATE_SIZE),
+            # Each split's accumulator is already half2. Compact storage keeps
+            # those exact values; the reduction still adds all 40 splits in FP32.
+            dtype=torch.float16 if compact_partials else torch.float32,
+            device=device,
+        )
+        activated = torch.empty(
+            (num_routes, INTERMEDIATE_SIZE), dtype=torch.float16, device=device
+        )
+        down_partials = torch.empty(
+            (num_routes, _DOWN_SPLITS, HIDDEN_SIZE),
+            dtype=torch.float32,
+            device=device,
+        )
     output = torch.empty_like(hidden_states)
-    ext.decode(
+    (ext.decode if aligned else ext.decode_legacy)(
         hidden_states,
         w13,
         w2,

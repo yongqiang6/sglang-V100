@@ -350,7 +350,8 @@ class TestSm70DecodeFusionGates(CustomTestCase):
 
     def test_gdn_verify_small_value_tile_covers_every_mtp_chain_length(self):
         """The 48-CTA default launch is the slow one on V100, so each supported
-        MTP chain length must select the 192-CTA tile, and nothing else may."""
+        MTP verify length must select a narrower value tile, and nothing else
+        may. Multi-request verify widens to BV=16 above four requests."""
         from sglang.kernels.ops.attention.linear import (
             fused_sigmoid_gating_recurrent as recurrent,
         )
@@ -364,7 +365,17 @@ class TestSm70DecodeFusionGates(CustomTestCase):
             for steps in range(2, sm70_dense_gemv.MAX_VERIFY_ROWS + 1):
                 self.assertEqual(launch(steps), (8, 1), steps)
             self.assertEqual(launch(8), (32, 1))
-            self.assertEqual(launch(4, n=2), (32, 1))
+            for steps in (2, 4):
+                for requests in (1, 2, 3, 4):
+                    self.assertEqual(
+                        launch(steps, n=requests), (8, 1), (steps, requests)
+                    )
+                for requests in (5, 8, 64):
+                    self.assertEqual(
+                        launch(steps, n=requests), (16, 1), (steps, requests)
+                    )
+            self.assertEqual(launch(3, n=2), (32, 1))
+            self.assertEqual(launch(2, n=0), (32, 1))
             self.assertEqual(launch(4, verify=False), (32, 1))
         with patch.object(recurrent, "_is_sm70", False):
             self.assertEqual(launch(4), (32, 1))
