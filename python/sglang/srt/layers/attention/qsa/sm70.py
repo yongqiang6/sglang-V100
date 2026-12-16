@@ -30,7 +30,10 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 logger = logging.getLogger(__name__)
 
 # [heads, head_dim] of the query and of the KV cache rows the CUDA kernels read.
-_EXACT_Q_SHAPE = (6, 256)
+# TP2 attention has 12 query heads over one KV head; the CUDA kernels run on
+# six-head slices and concatenate the outputs.
+_EXACT_Q_SHAPES = ((6, 256), (12, 256))
+_EXACT_Q_HEADS = 6
 _EXACT_KV_SHAPE = (1, 256)
 # The dense TileLang prefill and decode kernels are head-dim-256 only.
 _DENSE_HEAD_DIM = 256
@@ -120,7 +123,7 @@ def _exact_cache_shape(
         and q.dtype == torch.float16
         and q.ndim == 3
         and q.shape[0] > 0
-        and tuple(q.shape[1:]) == _EXACT_Q_SHAPE
+        and tuple(q.shape[1:]) in _EXACT_Q_SHAPES
         and topk_indices.ndim == 2
         and topk_indices.shape[0] == q.shape[0]
         and topk_indices.shape[1] > 0
@@ -140,6 +143,18 @@ def can_use_cache_prefill(q, k_buffer, v_buffer, forward_batch, topk_indices) ->
     )
 
 
+def _run_qsa_q_heads(q: torch.Tensor, run) -> torch.Tensor:
+    if q.shape[1] == _EXACT_Q_HEADS:
+        return run(q)
+    return torch.cat(
+        [
+            run(q[:, start : start + _EXACT_Q_HEADS, :].contiguous())
+            for start in range(0, q.shape[1], _EXACT_Q_HEADS)
+        ],
+        dim=1,
+    )
+
+
 def cache_prefill(
     q, k_buffer, v_buffer, req_to_token, forward_batch, topk_indices, softmax_scale
 ) -> torch.Tensor:
@@ -147,16 +162,19 @@ def cache_prefill(
         sm70_cuda_qsa_prefill,
     )
 
-    return sm70_cuda_qsa_prefill(
-        q.contiguous(),
-        k_buffer,
-        v_buffer,
-        req_to_token,
-        forward_batch.req_pool_indices,
-        topk_indices,
-        forward_batch.seq_lens,
-        softmax_scale,
-    )
+    def run(q_in):
+        return sm70_cuda_qsa_prefill(
+            q_in.contiguous(),
+            k_buffer,
+            v_buffer,
+            req_to_token,
+            forward_batch.req_pool_indices,
+            topk_indices,
+            forward_batch.seq_lens,
+            softmax_scale,
+        )
+
+    return _run_qsa_q_heads(q, run)
 
 
 def can_use_cache_decode(
@@ -176,9 +194,19 @@ def cache_decode(
         sm70_cuda_qsa_decode,
     )
 
-    return sm70_cuda_qsa_decode(
-        q, k_buffer, v_buffer, req_to_token, req_indices, topk_indices, seq_lens, scale
-    )
+    def run(q_in):
+        return sm70_cuda_qsa_decode(
+            q_in,
+            k_buffer,
+            v_buffer,
+            req_to_token,
+            req_indices,
+            topk_indices,
+            seq_lens,
+            scale,
+        )
+
+    return _run_qsa_q_heads(q, run)
 
 
 def can_use_dense_decode(
@@ -205,7 +233,7 @@ def can_use_dense_decode(
         and v_buffer.ndim == k_buffer.ndim
         and k_buffer.shape[-2:] == v_buffer.shape[-2:]
         and k_buffer.shape[-1] == _DENSE_HEAD_DIM
-        and q.shape[1] == _EXACT_Q_SHAPE[0] * k_buffer.shape[-2]
+        and q.shape[1] == _EXACT_Q_SHAPES[0][0] * k_buffer.shape[-2]
     )
 
 

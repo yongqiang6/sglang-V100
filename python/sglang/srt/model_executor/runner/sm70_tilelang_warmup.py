@@ -43,6 +43,7 @@ def maybe_warmup_sm70_tilelang_prefill(runner: BaseRunner) -> None:
     if (
         mr.is_draft_worker
         or not mr.is_generation
+        or mr.server_args.enable_dp_attention
         or mr.spec_algorithm.is_speculative()
         or not _uses_tilelang_v100(mr.attn_backend)
     ):

@@ -34,6 +34,19 @@ MAX_TOKENS = 64
 # Marlin-repacked int32 weights, [experts, K/16, 2N] for 4-bit.
 W13_SHAPE = (NUM_EXPERTS, HIDDEN_SIZE // 16, 2 * 2 * INTERMEDIATE_SIZE)
 W2_SHAPE = (NUM_EXPERTS, INTERMEDIATE_SIZE // 16, 2 * HIDDEN_SIZE)
+# EP4 (E=128 local experts, I=640) Marlin-repacked shapes.
+EP4_NUM_LOCAL_EXPERTS = 128
+EP4_INTERMEDIATE_SIZE = 640
+EP4_W13_SHAPE = (
+    EP4_NUM_LOCAL_EXPERTS,
+    HIDDEN_SIZE // 16,
+    2 * 2 * EP4_INTERMEDIATE_SIZE,
+)
+EP4_W2_SHAPE = (
+    EP4_NUM_LOCAL_EXPERTS,
+    EP4_INTERMEDIATE_SIZE // 16,
+    2 * HIDDEN_SIZE,
+)
 # Split counts of the gate/up and down partial kernels.
 _GATE_UP_SPLITS = 40
 _DOWN_SPLITS = 5
@@ -129,6 +142,36 @@ def sm70_nvfp4_moe_decode(
         raise RuntimeError("SM70 NVFP4 MoE decode extension is unavailable")
     num_routes = hidden_states.shape[0] * TOP_K
     device = hidden_states.device
+    output = torch.empty_like(hidden_states)
+    if (
+        tuple(w13.shape) == EP4_W13_SHAPE
+        and tuple(w2.shape) == EP4_W2_SHAPE
+        and hasattr(ext, "decode_ep4")
+    ):
+        gate_up_partials = torch.empty(
+            (num_routes, 2 * EP4_INTERMEDIATE_SIZE),
+            dtype=torch.float32,
+            device=device,
+        )
+        max_pairs = (num_routes + min(num_routes, EP4_NUM_LOCAL_EXPERTS)) // 2
+        scratch = torch.empty(
+            (max_pairs * 4 + num_routes + 4,), dtype=torch.int32, device=device
+        )
+        ext.decode_ep4(
+            hidden_states,
+            w13,
+            w2,
+            w13_scales,
+            w2_scales,
+            w13_global,
+            w2_global,
+            topk_ids.contiguous(),
+            topk_weights.contiguous(),
+            gate_up_partials,
+            scratch,
+            output,
+        )
+        return output
     compact_partials = envs.SGLANG_V100_NVFP4_MOE_HALF_PARTIALS.get()
     aligned = not compact_partials and _fused_operands_aligned(
         hidden_states, w13, w2, w13_scales, w2_scales
@@ -159,7 +202,6 @@ def sm70_nvfp4_moe_decode(
             dtype=torch.float32,
             device=device,
         )
-    output = torch.empty_like(hidden_states)
     (ext.decode if aligned else ext.decode_legacy)(
         hidden_states,
         w13,

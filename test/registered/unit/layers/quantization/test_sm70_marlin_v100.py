@@ -323,6 +323,10 @@ class TestSm70MarlinV100(CustomTestCase):
             self.assertTrue(decode_case(tokens=4))
             # Several requests' verify rows; the kernels are indexed by route.
             self.assertTrue(decode_case(tokens=64))
+            # EP4 maps global top-k ids to local experts (remote -> -1).
+            self.assertTrue(
+                decode_case(quant={"expert_map": torch.zeros(512, dtype=torch.int32)})
+            )
             with envs.SGLANG_V100_NVFP4_MOE_DECODE_MAX_TOKENS.override(7):
                 self.assertTrue(decode_case(tokens=7))
                 self.assertFalse(decode_case(tokens=8))
@@ -335,7 +339,6 @@ class TestSm70MarlinV100(CustomTestCase):
                 "gemm1 alpha": decode_case(config={"gemm1_alpha": 1.702}),
                 "no combine": decode_case(config={"no_combine": True}),
                 "expert parallel": decode_case(config={"num_local_experts": 128}),
-                "expert map": decode_case(quant={"expert_map": torch.zeros(512)}),
                 "w13 bias": decode_case(quant={"w13_bias": torch.zeros(1)}),
                 "zero points": decode_case(quant={"w13_qzeros": torch.zeros(1)}),
                 "other hidden size": decode_case(

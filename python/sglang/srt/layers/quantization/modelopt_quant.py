@@ -2336,6 +2336,23 @@ def _input_scale_to_local_experts(
     )
 
 
+def _slice_ep_input_scales(
+    layer: torch.nn.Module,
+    w13_input_scale: torch.Tensor,
+    w2_input_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Slice global per-expert activation scales to this EP rank's experts."""
+    if layer.moe_ep_size <= 1 or layer.num_local_experts >= layer.num_experts:
+        return w13_input_scale, w2_input_scale
+    ep_start = layer.moe_ep_rank * layer.num_local_experts
+    ep_end = ep_start + layer.num_local_experts
+    if w13_input_scale.shape[0] == layer.num_experts:
+        w13_input_scale = w13_input_scale[ep_start:ep_end]
+    if w2_input_scale.shape[0] == layer.num_experts:
+        w2_input_scale = w2_input_scale[ep_start:ep_end]
+    return w13_input_scale, w2_input_scale
+
+
 def _compute_gemm1_alphas(
     w13_weight_scale_2: torch.Tensor,
     w13_input_scale: torch.Tensor,
@@ -2811,6 +2828,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         else:
             w13_input_scale = layer.w13_input_scale.max(dim=-1).values.to(torch.float32)
             w2_input_scale = layer.w2_input_scale
+            w13_input_scale, w2_input_scale = _slice_ep_input_scales(
+                layer, w13_input_scale, w2_input_scale
+            )
 
         use_w4a16 = (
             self._is_cutedsl_v2_standard or moe_runner_backend.is_flashinfer_megamoe()

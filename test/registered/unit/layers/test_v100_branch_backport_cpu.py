@@ -9,16 +9,22 @@ import torch
 from sglang.kernels.jit.utils import KERNEL_PATH
 from sglang.kernels.ops.attention import qsa_indexer as qsa_ops
 from sglang.kernels.ops.moe import sm70_nvfp4_moe_decode as sm70
+from sglang.kernels.ops.moe import sm70_nvfp4_moe_prefill as sm70_pf
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.graph_metadata import _sm70_graph_page_tiles
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qsa import mqa as qsa_mqa
 from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_mod
+from sglang.srt.layers.attention.qsa import sm70 as qsa_sm70
 from sglang.srt.layers.attention.qsa.metadata import QSAIndexerMetadata
+from sglang.srt.layers.moe.moe_runner import marlin as marlin_mod
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.quantization.modelopt_quant import _slice_ep_input_scales
 from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     _cache_aligned_final_chunk,
 )
+from sglang.srt.model_executor.runner import sm70_tilelang_warmup
 from sglang.srt.models.qwen3_5 import Qwen3_5AttentionDecoderLayer
 from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -579,6 +585,554 @@ class TestV100Backport28749CPU(CustomTestCase):
             metadata.host_value("other", lambda: calls.append(2) or 9), 7
         )
         self.assertEqual(calls, [1])
+
+
+class _FakeCudaTensor:
+    def __init__(self, shape, dtype, *, offset=0, contiguous=True):
+        self.shape = tuple(shape)
+        self.dtype = dtype
+        self.ndim = len(shape)
+        self.is_cuda = True
+        self._contiguous = contiguous
+        self._ptr = (1 << 20) | offset
+
+    def is_contiguous(self):
+        return self._contiguous
+
+    def data_ptr(self):
+        return self._ptr
+
+
+class TestV100Backport97388CPU(CustomTestCase):
+    def _prefill_tensors(
+        self,
+        *,
+        m=16,
+        k=2560,
+        experts=512,
+        inter_size=160,
+        hidden_dtype=torch.float16,
+        hidden_offset=0,
+        hidden_contiguous=True,
+        scales_dtype=torch.float8_e4m3fn,
+        globals_dtype=torch.float32,
+        topk_weights_dtype=torch.float32,
+        globals_present=True,
+    ):
+        keys = k // 16
+        hidden = _FakeCudaTensor(
+            (m, k),
+            hidden_dtype,
+            offset=hidden_offset,
+            contiguous=hidden_contiguous,
+        )
+        w13 = _FakeCudaTensor(
+            (experts, keys, 2 * 2 * inter_size), torch.int32
+        )
+        w2 = _FakeCudaTensor(
+            (experts, inter_size // 16, 2 * k), torch.int32
+        )
+        w13_scales = _FakeCudaTensor(
+            (experts, keys, 2 * inter_size), scales_dtype
+        )
+        w2_scales = _FakeCudaTensor(
+            (experts, inter_size // 16, k), scales_dtype
+        )
+        globals_ = (
+            _FakeCudaTensor((experts,), globals_dtype)
+            if globals_present
+            else None
+        )
+        topk_ids = _FakeCudaTensor((m, 10), torch.int32)
+        topk_weights = _FakeCudaTensor((m, 10), topk_weights_dtype)
+        return (
+            hidden,
+            w13,
+            w2,
+            w13_scales,
+            w2_scales,
+            globals_,
+            globals_,
+            topk_ids,
+            topk_weights,
+        )
+
+    def test_sm70_nvfp4_prefill_support_gate(self):
+        with (
+            patch.object(sm70_pf, "sm70_nvfp4_moe_prefill_available", return_value=True),
+            envs.SGLANG_SM70_NVFP4_HMMA_PREFILL.override(True),
+        ):
+            self.assertTrue(
+                sm70_pf.sm70_nvfp4_moe_prefill_supported(
+                    *self._prefill_tensors(m=16, k=2560, experts=512, inter_size=160)
+                )
+            )
+            self.assertTrue(
+                sm70_pf.sm70_nvfp4_moe_prefill_supported(
+                    *self._prefill_tensors(m=32, k=2560, experts=128, inter_size=640)
+                )
+            )
+            rejected = {
+                "too few rows": self._prefill_tensors(m=15),
+                "bf16": self._prefill_tensors(hidden_dtype=torch.bfloat16),
+                "strided input": self._prefill_tensors(hidden_contiguous=False),
+                "unaligned input": self._prefill_tensors(hidden_offset=2),
+                "unaligned scales": self._prefill_tensors(
+                    scales_dtype=torch.float8_e4m3fn
+                ),
+                "wrong scales dtype": self._prefill_tensors(
+                    scales_dtype=torch.float16
+                ),
+                "wrong global dtype": self._prefill_tensors(
+                    globals_dtype=torch.float16
+                ),
+                "missing global": self._prefill_tensors(globals_present=False),
+                "wrong weights dtype": self._prefill_tensors(
+                    topk_weights_dtype=torch.float16
+                ),
+                "k not multiple of 64": self._prefill_tensors(
+                    k=2080, inter_size=160
+                ),
+            }
+            scales = list(rejected["unaligned scales"])
+            scales[3] = _FakeCudaTensor(
+                scales[3].shape, torch.float8_e4m3fn, offset=4
+            )
+            rejected["unaligned scales"] = tuple(scales)
+            for label, tensors in rejected.items():
+                with self.subTest(label):
+                    self.assertFalse(
+                        sm70_pf.sm70_nvfp4_moe_prefill_supported(*tensors), label
+                    )
+            with envs.SGLANG_SM70_NVFP4_HMMA_PREFILL.override(False):
+                self.assertFalse(
+                    sm70_pf.sm70_nvfp4_moe_prefill_supported(
+                        *self._prefill_tensors()
+                    )
+                )
+        with patch.object(
+            sm70_pf, "sm70_nvfp4_moe_prefill_available", return_value=False
+        ):
+            self.assertFalse(
+                sm70_pf.sm70_nvfp4_moe_prefill_supported(*self._prefill_tensors())
+            )
+
+    def test_sm70_nvfp4_prefill_dispatch_atomic_and_block_m(self):
+        ext = SimpleNamespace()
+        calls = {}
+
+        def gate_up_fwd(A, Bq, Bs, gs, sids, eids, npad, out, topk, block_m):
+            calls["gate_up"] = (tuple(A.shape), topk, block_m, tuple(out.shape))
+
+        def down_fwd(A, Bq, Bs, gs, sids, eids, npad, tw, out, topk, block_m, atomic):
+            calls["down"] = (
+                tuple(A.shape),
+                topk,
+                block_m,
+                atomic,
+                tuple(out.shape),
+                out.dtype,
+            )
+
+        def cast_f32_to_f16(src, dst):
+            calls["cast"] = (tuple(src.shape), tuple(dst.shape))
+
+        ext.gate_up_fwd = gate_up_fwd
+        ext.down_fwd = down_fwd
+        ext.cast_f32_to_f16 = cast_f32_to_f16
+
+        def fake_align(topk_ids, block_m, num_experts):
+            calls["align"] = (tuple(topk_ids.shape), block_m, num_experts)
+            return (
+                torch.zeros(4, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int32),
+                torch.ones(1, dtype=torch.int32),
+            )
+
+        hidden = torch.empty(16, 64, dtype=torch.float16)
+        topk_ids = torch.zeros(16, 10, dtype=torch.int32)
+        topk_weights = torch.zeros(16, 10, dtype=torch.float32)
+        globals_ = torch.ones(512, dtype=torch.float32)
+        with (
+            patch.object(sm70_pf, "_load_extension", return_value=ext),
+            patch(
+                "sglang.kernels.ops.activation.silu_and_mul",
+                side_effect=lambda inp, out: out,
+            ),
+            patch(
+                "sglang.srt.layers.moe.fused_moe_triton.moe_align_block_size",
+                side_effect=fake_align,
+            ),
+            patch(
+                "sglang.kernels.ops.moe.fused_moe_triton_kernels.moe_sum_reduce_triton"
+            ) as sum_reduce,
+        ):
+            out = sm70_pf.sm70_nvfp4_moe_prefill(
+                hidden,
+                SimpleNamespace(shape=(512, 4, 128)),
+                SimpleNamespace(shape=(512, 2, 128)),
+                SimpleNamespace(shape=(512, 4, 128)),
+                SimpleNamespace(shape=(512, 2, 128)),
+                globals_,
+                globals_,
+                topk_ids,
+                topk_weights,
+                is_ep=False,
+            )
+            self.assertEqual(out.shape, (16, 64))
+            self.assertEqual(calls["align"], ((16, 10), 32, 512))
+            self.assertEqual(calls["gate_up"], ((16, 64), 10, 32, (160, 64)))
+            self.assertFalse(calls["down"][3])
+            self.assertEqual(calls["down"][4], (160, 64))
+            self.assertEqual(calls["down"][5], torch.float16)
+            sum_reduce.assert_called_once()
+
+            calls.clear()
+            out = sm70_pf.sm70_nvfp4_moe_prefill(
+                hidden,
+                SimpleNamespace(shape=(128, 4, 128)),
+                SimpleNamespace(shape=(128, 2, 128)),
+                SimpleNamespace(shape=(128, 4, 128)),
+                SimpleNamespace(shape=(128, 2, 128)),
+                globals_,
+                globals_,
+                topk_ids,
+                topk_weights,
+                is_ep=True,
+            )
+            self.assertTrue(calls["down"][3])
+            self.assertEqual(calls["down"][4], (16, 64))
+            self.assertEqual(calls["down"][5], torch.float32)
+            self.assertIn("cast", calls)
+            self.assertEqual(calls["align"], ((16, 10), 32, 128))
+            self.assertEqual(out.shape, (16, 64))
+
+            calls.clear()
+            out = sm70_pf.sm70_nvfp4_moe_prefill(
+                hidden,
+                SimpleNamespace(shape=(4, 4, 128)),
+                SimpleNamespace(shape=(4, 2, 128)),
+                SimpleNamespace(shape=(4, 4, 128)),
+                SimpleNamespace(shape=(4, 2, 128)),
+                globals_[:4],
+                globals_[:4],
+                topk_ids,
+                topk_weights,
+                is_ep=False,
+            )
+            self.assertEqual(calls["align"], ((16, 10), 64, 4))
+            self.assertEqual(out.shape, (16, 64))
+
+    def test_sm70_nvfp4_decode_ep4_dispatch(self):
+        class FakeExt:
+            def __init__(self):
+                self.calls = []
+
+            def decode_ep4(self, *args):
+                self.calls.append(args)
+                return args[-1]
+
+        ext = FakeExt()
+        rows = 4
+        hidden = torch.empty(rows, 2560, dtype=torch.float16)
+        w13 = SimpleNamespace(shape=sm70.EP4_W13_SHAPE)
+        w2 = SimpleNamespace(shape=sm70.EP4_W2_SHAPE)
+        topk_ids = torch.zeros(rows, 10, dtype=torch.int32)
+        topk_weights = torch.zeros(rows, 10, dtype=torch.float32)
+        with patch.object(sm70, "_load_ops", return_value=ext):
+            out = sm70.sm70_nvfp4_moe_decode(
+                hidden,
+                w13,
+                w2,
+                torch.empty(1),
+                torch.empty(1),
+                torch.empty(128),
+                torch.empty(128),
+                topk_ids,
+                topk_weights,
+            )
+        self.assertEqual(len(ext.calls), 1)
+        args = ext.calls[0]
+        routes = rows * sm70.TOP_K
+        self.assertEqual(args[9].shape, (routes, 2 * sm70.EP4_INTERMEDIATE_SIZE))
+        self.assertEqual(args[9].dtype, torch.float32)
+        max_pairs = (routes + min(routes, sm70.EP4_NUM_LOCAL_EXPERTS)) // 2
+        self.assertEqual(args[10].shape, (max_pairs * 4 + routes + 4,))
+        self.assertEqual(args[10].dtype, torch.int32)
+        self.assertIs(args[-1], out)
+        self.assertEqual(out.shape, hidden.shape)
+
+    def _marlin_quant(self, w13_shape, w2_shape, experts, local_experts):
+        return SimpleNamespace(
+            w13_qweight=SimpleNamespace(dtype=torch.int32, shape=w13_shape),
+            w2_qweight=SimpleNamespace(dtype=torch.int32, shape=w2_shape),
+            w13_scales=SimpleNamespace(dtype=torch.float8_e4m3fn),
+            w2_scales=SimpleNamespace(dtype=torch.float8_e4m3fn),
+            weight_bits=4,
+            w13_qzeros=None,
+            w2_qzeros=None,
+            w13_g_idx=None,
+            w2_g_idx=None,
+            w13_bias=None,
+            w2_bias=None,
+            expert_map=None,
+            w13_global_scale=torch.ones(local_experts, dtype=torch.float32),
+            w2_global_scale=torch.ones(local_experts, dtype=torch.float32),
+        )
+
+    def _runner_cfg(self, experts, local_experts):
+        return MoeRunnerConfig(
+            num_experts=experts,
+            num_local_experts=local_experts,
+            is_gated=True,
+            activation="silu",
+            gemm1_alpha=None,
+            gemm1_clamp_limit=None,
+            swiglu_limit=None,
+            no_combine=False,
+            routed_scaling_factor=1.0,
+        )
+
+    def test_marlin_sm70_nvfp4_decode_and_prefill_gates(self):
+        hidden = torch.empty(2, 2560, dtype=torch.float16)
+        ids = torch.zeros(2, 10, dtype=torch.int32)
+        weights = torch.zeros(2, 10, dtype=torch.float32)
+        with (
+            patch.object(
+                sm70, "sm70_nvfp4_moe_decode_available", return_value=True
+            ),
+            patch.object(sm70, "sm70_nvfp4_moe_ops_loaded", return_value=True),
+        ):
+            tp4_quant = self._marlin_quant(
+                sm70.W13_SHAPE, sm70.W2_SHAPE, 512, 512
+            )
+            ep4_quant = self._marlin_quant(
+                sm70.EP4_W13_SHAPE,
+                sm70.EP4_W2_SHAPE,
+                sm70.NUM_EXPERTS,
+                sm70.EP4_NUM_LOCAL_EXPERTS,
+            )
+            self.assertTrue(
+                marlin_mod._use_sm70_nvfp4_decode(
+                    hidden, ids, weights, tp4_quant, self._runner_cfg(512, 512)
+                )
+            )
+            self.assertTrue(
+                marlin_mod._use_sm70_nvfp4_decode(
+                    hidden, ids, weights, ep4_quant, self._runner_cfg(512, 128)
+                )
+            )
+            exported = torch.arange(512, dtype=torch.int32)
+            ep4_quant.expert_map = exported
+            self.assertTrue(
+                marlin_mod._use_sm70_nvfp4_decode(
+                    hidden, ids, weights, ep4_quant, self._runner_cfg(512, 128)
+                )
+            )
+            self.assertFalse(
+                marlin_mod._use_sm70_nvfp4_decode(
+                    hidden, ids, weights, ep4_quant, self._runner_cfg(512, 512)
+                )
+            )
+            wrong_globals = self._marlin_quant(
+                sm70.EP4_W13_SHAPE,
+                sm70.EP4_W2_SHAPE,
+                512,
+                512,
+            )
+            self.assertFalse(
+                marlin_mod._use_sm70_nvfp4_decode(
+                    hidden,
+                    ids,
+                    weights,
+                    wrong_globals,
+                    self._runner_cfg(512, 128),
+                )
+            )
+
+        prefill_hidden = torch.empty(65, 2560, dtype=torch.float16)
+        tp4_quant = self._marlin_quant(sm70.W13_SHAPE, sm70.W2_SHAPE, 512, 512)
+        cfg = self._runner_cfg(512, 512)
+        self.assertTrue(
+            marlin_mod._use_sm70_nvfp4_prefill(prefill_hidden, tp4_quant, cfg)
+        )
+        self.assertFalse(
+            marlin_mod._use_sm70_nvfp4_prefill(
+                torch.empty(64, 2560, dtype=torch.float16), tp4_quant, cfg
+            )
+        )
+        bad_cfg = MoeRunnerConfig(
+            num_experts=512,
+            num_local_experts=512,
+            is_gated=True,
+            activation="silu",
+            swiglu_limit=1.0,
+        )
+        self.assertFalse(
+            marlin_mod._use_sm70_nvfp4_prefill(prefill_hidden, tp4_quant, bad_cfg)
+        )
+
+    def test_marlin_dispatches_prefill_with_mapped_ep4_ids(self):
+        prefill_hidden = torch.empty(65, 2560, dtype=torch.float16)
+        quant = self._marlin_quant(
+            sm70.EP4_W13_SHAPE,
+            sm70.EP4_W2_SHAPE,
+            sm70.NUM_EXPERTS,
+            sm70.EP4_NUM_LOCAL_EXPERTS,
+        )
+        quant.expert_map = torch.arange(512, dtype=torch.int32) % 128
+        cfg = self._runner_cfg(512, 128)
+        topk_ids = torch.arange(10, dtype=torch.int32).repeat(65, 1)
+        topk_weights = torch.ones(65, 10, dtype=torch.float32)
+        dispatch = SimpleNamespace(
+            hidden_states=prefill_hidden,
+            topk_output=SimpleNamespace(
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                router_logits=None,
+            ),
+        )
+        prefill_calls = {}
+
+        def fake_prefill(hidden, *args, is_ep=False):
+            prefill_calls["args"] = args
+            prefill_calls["is_ep"] = is_ep
+            return torch.zeros(65, 2560, dtype=torch.float16)
+
+        with (
+            patch.object(
+                sm70_pf,
+                "sm70_nvfp4_moe_prefill_supported",
+                return_value=True,
+            ),
+            patch.object(
+                sm70_pf,
+                "sm70_nvfp4_moe_prefill",
+                side_effect=fake_prefill,
+            ),
+        ):
+            result = marlin_mod.fused_experts_none_to_marlin(
+                dispatch, quant, cfg
+            )
+        self.assertEqual(result.hidden_states.shape, (65, 2560))
+        self.assertTrue(prefill_calls["is_ep"])
+        mapped_ids = prefill_calls["args"][6]
+        self.assertTrue(
+            torch.equal(mapped_ids, quant.expert_map[topk_ids])
+        )
+
+    def test_qsa_sm70_splits_twelve_query_heads_into_kernel_slices(self):
+        q_rows = 2
+        q = torch.arange(q_rows * 12 * 256, dtype=torch.float32).reshape(
+            q_rows, 12, 256
+        )
+        out = qsa_sm70._run_qsa_q_heads(q, lambda x: x.clone())
+        self.assertEqual(out.shape, q.shape)
+        self.assertTrue(torch.equal(out, q))
+
+        calls = []
+
+        def fake_decode(q_in, *args):
+            calls.append(tuple(q_in.shape))
+            return q_in.clone()
+
+        from sglang.kernels.ops.attention.tilelang_fa_v100 import _decode_cuda
+
+        k = torch.empty(16, 1, 256)
+        v = torch.empty(16, 1, 256)
+        req_to_token = torch.zeros(1, 16, dtype=torch.int32)
+        req_idx = torch.zeros(1, dtype=torch.int32)
+        topk = torch.zeros(q_rows, 4, dtype=torch.int32)
+        seq_lens = torch.tensor([8], dtype=torch.int32)
+        with patch.object(
+            _decode_cuda, "sm70_cuda_qsa_decode", side_effect=fake_decode
+        ):
+            decoded = qsa_sm70.cache_decode(
+                q, k, v, req_to_token, req_idx, topk, seq_lens, 0.1
+            )
+        self.assertEqual(calls, [(q_rows, 6, 256), (q_rows, 6, 256)])
+        self.assertTrue(torch.equal(decoded, q))
+
+        calls.clear()
+        with patch.object(
+            _decode_cuda, "sm70_cuda_qsa_prefill", side_effect=fake_decode
+        ):
+            forward_batch = SimpleNamespace(
+                req_pool_indices=req_idx,
+                seq_lens=torch.tensor([8], dtype=torch.int32),
+            )
+            prefilled = qsa_sm70.cache_prefill(
+                q, k, v, req_to_token, forward_batch, topk, 0.1
+            )
+        self.assertEqual(calls, [(q_rows, 6, 256), (q_rows, 6, 256)])
+        self.assertTrue(torch.equal(prefilled, q))
+
+        fake_q = SimpleNamespace(
+            is_cuda=True,
+            device=torch.device("cpu"),
+            dtype=torch.float16,
+            ndim=3,
+            shape=(4, 12, 256),
+            shape_ok=True,
+        )
+        # SimpleNamespace supports .shape indexing via tuple.
+        fake_q.shape = (4, 12, 256)
+        fake_k = SimpleNamespace(
+            dtype=torch.float8_e5m2, ndim=3, shape=(16, 1, 256)
+        )
+        fake_v = SimpleNamespace(
+            dtype=torch.float8_e5m2, ndim=3, shape=(16, 1, 256)
+        )
+        with patch.object(qsa_sm70, "is_sm70", lambda device: True):
+            self.assertTrue(
+                qsa_sm70._exact_cache_shape(
+                    fake_q, fake_k, fake_v, torch.zeros(4, 4, dtype=torch.int32)
+                )
+            )
+            fake_q.shape = (4, 8, 256)
+            self.assertFalse(
+                qsa_sm70._exact_cache_shape(
+                    fake_q, fake_k, fake_v, torch.zeros(4, 4, dtype=torch.int32)
+                )
+            )
+
+    def test_modelopt_ep_input_scales_slice_to_local_experts(self):
+        layer = SimpleNamespace(
+            moe_ep_size=4,
+            moe_ep_rank=1,
+            num_local_experts=4,
+            num_experts=16,
+        )
+        w13 = torch.arange(16, dtype=torch.float32) + 0.5
+        w2 = torch.arange(16, dtype=torch.float32) + 100.0
+        w13_local, w2_local = _slice_ep_input_scales(layer, w13, w2)
+        self.assertTrue(torch.equal(w13_local, w13[4:8]))
+        self.assertTrue(torch.equal(w2_local, w2[4:8]))
+        local13 = torch.arange(4, dtype=torch.float32)
+        local2 = torch.ones(4, dtype=torch.float32)
+        same = _slice_ep_input_scales(layer, local13, local2)
+        self.assertIs(same[0], local13)
+        self.assertIs(same[1], local2)
+        layer.moe_ep_size = 1
+        same = _slice_ep_input_scales(layer, w13, w2)
+        self.assertIs(same[0], w13)
+        self.assertIs(same[1], w2)
+
+    def test_sm70_tilelang_warmup_skips_dp_attention(self):
+        mr = SimpleNamespace(
+            is_draft_worker=False,
+            is_generation=True,
+            server_args=SimpleNamespace(enable_dp_attention=True),
+            spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
+            attn_backend=object(),
+        )
+        runner = SimpleNamespace(model_runner=mr)
+        with (
+            patch.object(sm70_tilelang_warmup, "_uses_tilelang_v100", return_value=True),
+            patch.object(sm70_tilelang_warmup, "log_info_on_rank0") as log_info,
+        ):
+            sm70_tilelang_warmup.maybe_warmup_sm70_tilelang_prefill(runner)
+        log_info.assert_not_called()
 
 
 if __name__ == "__main__":

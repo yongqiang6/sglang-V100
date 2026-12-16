@@ -1281,6 +1281,11 @@ class Envs:
     # Store the existing half2 gate/up partials without expanding them to FP32.
     # The 40-way reduction remains FP32; opt in until V100 timing is measured.
     SGLANG_V100_NVFP4_MOE_HALF_PARTIALS = EnvBool(False)
+    # Native Volta hmma.884 grouped NVFP4 MoE prefill reusing Marlin weights.
+    SGLANG_SM70_NVFP4_HMMA_PREFILL = EnvBool(True)
+    # Force FP32 atomic down_proj accumulation for TP4 NVFP4 prefill (EP4
+    # always uses atomics to avoid the per-route down output and sum-reduce).
+    SGLANG_SM70_NVFP4_PREFILL_ATOMIC = EnvBool(False)
     # SM70 FP16 GEMV / two-four-row GEMM for decode and MTP verify projections.
     SGLANG_SM70_DENSE_GEMV = EnvBool(True)
     # SM70 Qwen3.8 decode fusions: HC mix and inject gates, GDN and shared-expert

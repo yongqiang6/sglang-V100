@@ -112,6 +112,28 @@ class MarlinMoeQuantInfo(MoeQuantInfo):
     w2_bias: Optional[torch.Tensor] = None
 
 
+def _sm70_nvfp4_shapes(
+    quant_info: "MarlinMoeQuantInfo", runner_config: MoeRunnerConfig
+) -> tuple[bool, bool]:
+    from sglang.kernels.ops.moe import sm70_nvfp4_moe_decode as sm70
+
+    w13_shape = tuple(quant_info.w13_qweight.shape)
+    w2_shape = tuple(quant_info.w2_qweight.shape)
+    is_tp4 = (
+        w13_shape == sm70.W13_SHAPE
+        and w2_shape == sm70.W2_SHAPE
+        and runner_config.num_experts == runner_config.num_local_experts
+        == sm70.NUM_EXPERTS
+    )
+    is_ep4 = (
+        w13_shape == sm70.EP4_W13_SHAPE
+        and w2_shape == sm70.EP4_W2_SHAPE
+        and runner_config.num_experts == sm70.NUM_EXPERTS
+        and runner_config.num_local_experts == sm70.EP4_NUM_LOCAL_EXPERTS
+    )
+    return is_tp4, is_ep4
+
+
 def _use_sm70_nvfp4_decode(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -126,6 +148,12 @@ def _use_sm70_nvfp4_decode(
     """
     from sglang.kernels.ops.moe import sm70_nvfp4_moe_decode as sm70
 
+    is_tp4, is_ep4 = _sm70_nvfp4_shapes(quant_info, runner_config)
+    if not (is_tp4 or is_ep4):
+        return False
+    expected_globals = (
+        sm70.EP4_NUM_LOCAL_EXPERTS if is_ep4 else sm70.NUM_EXPERTS
+    )
     num_tokens = hidden_states.shape[0]
     return (
         hidden_states.dtype == torch.float16
@@ -139,8 +167,7 @@ def _use_sm70_nvfp4_decode(
         and topk_weights.is_contiguous()
         and quant_info.weight_bits == 4
         and quant_info.w13_qweight.dtype == torch.int32
-        and tuple(quant_info.w13_qweight.shape) == sm70.W13_SHAPE
-        and tuple(quant_info.w2_qweight.shape) == sm70.W2_SHAPE
+        and quant_info.w2_qweight.dtype == torch.int32
         and quant_info.w13_scales.dtype == torch.float8_e4m3fn
         and quant_info.w2_scales.dtype == torch.float8_e4m3fn
         and quant_info.w13_qzeros is None
@@ -149,15 +176,12 @@ def _use_sm70_nvfp4_decode(
         and quant_info.w2_g_idx is None
         and quant_info.w13_bias is None
         and quant_info.w2_bias is None
-        and quant_info.expert_map is None
         and quant_info.w13_global_scale is not None
         and quant_info.w2_global_scale is not None
         and quant_info.w13_global_scale.dtype == torch.float32
         and quant_info.w2_global_scale.dtype == torch.float32
-        and quant_info.w13_global_scale.numel() == sm70.NUM_EXPERTS
-        and quant_info.w2_global_scale.numel() == sm70.NUM_EXPERTS
-        and runner_config.num_experts == sm70.NUM_EXPERTS
-        and runner_config.num_local_experts == sm70.NUM_EXPERTS
+        and quant_info.w13_global_scale.numel() == expected_globals
+        and quant_info.w2_global_scale.numel() == expected_globals
         and runner_config.is_gated
         and runner_config.activation == "silu"
         and runner_config.gemm1_alpha is None
@@ -167,6 +191,39 @@ def _use_sm70_nvfp4_decode(
         and runner_config.routed_scaling_factor in (None, 1.0)
         and sm70.sm70_nvfp4_moe_decode_available()
         and sm70.sm70_nvfp4_moe_ops_loaded()
+    )
+
+
+def _use_sm70_nvfp4_prefill(
+    hidden_states: torch.Tensor,
+    quant_info: MarlinMoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> bool:
+    """Whether this call should try the native SM70 NVFP4 MoE prefill kernel."""
+    from sglang.kernels.ops.moe import sm70_nvfp4_moe_decode as sm70
+
+    return (
+        hidden_states.dtype == torch.float16
+        and hidden_states.ndim == 2
+        and hidden_states.shape[0] > sm70.max_tokens()
+        and quant_info.weight_bits == 4
+        and quant_info.w13_qzeros is None
+        and quant_info.w2_qzeros is None
+        and quant_info.w13_scales.dtype == torch.float8_e4m3fn
+        and quant_info.w2_scales.dtype == torch.float8_e4m3fn
+        and quant_info.w13_global_scale is not None
+        and quant_info.w2_global_scale is not None
+        and quant_info.w13_g_idx is None
+        and quant_info.w2_g_idx is None
+        and quant_info.w13_bias is None
+        and quant_info.w2_bias is None
+        and runner_config.is_gated
+        and runner_config.activation == "silu"
+        and runner_config.gemm1_alpha is None
+        and runner_config.gemm1_clamp_limit is None
+        and runner_config.swiglu_limit is None
+        and not runner_config.no_combine
+        and runner_config.routed_scaling_factor in (None, 1.0)
     )
 
 
@@ -223,6 +280,11 @@ def fused_experts_none_to_marlin(
             sm70_nvfp4_moe_decode,
         )
 
+        dec_topk_ids = (
+            quant_info.expert_map[topk_output.topk_ids]
+            if quant_info.expert_map is not None
+            else topk_output.topk_ids
+        )
         return StandardCombineInput(
             hidden_states=sm70_nvfp4_moe_decode(
                 hidden_states,
@@ -232,10 +294,51 @@ def fused_experts_none_to_marlin(
                 quant_info.w2_scales,
                 quant_info.w13_global_scale,
                 quant_info.w2_global_scale,
-                topk_output.topk_ids,
+                dec_topk_ids,
                 topk_output.topk_weights,
             )
         )
+
+    if _use_sm70_nvfp4_prefill(hidden_states, quant_info, runner_config):
+        from sglang.kernels.ops.moe.sm70_nvfp4_moe_prefill import (
+            sm70_nvfp4_moe_prefill,
+            sm70_nvfp4_moe_prefill_supported,
+        )
+
+        if sm70_nvfp4_moe_prefill_supported(
+            hidden_states,
+            quant_info.w13_qweight,
+            quant_info.w2_qweight,
+            quant_info.w13_scales,
+            quant_info.w2_scales,
+            quant_info.w13_global_scale,
+            quant_info.w2_global_scale,
+            topk_output.topk_ids,
+            topk_output.topk_weights,
+        ):
+            is_ep = (
+                runner_config.num_experts != runner_config.num_local_experts
+                or quant_info.expert_map is not None
+            )
+            pf_topk_ids = (
+                quant_info.expert_map[topk_output.topk_ids]
+                if quant_info.expert_map is not None
+                else topk_output.topk_ids
+            )
+            return StandardCombineInput(
+                hidden_states=sm70_nvfp4_moe_prefill(
+                    hidden_states,
+                    quant_info.w13_qweight,
+                    quant_info.w2_qweight,
+                    quant_info.w13_scales,
+                    quant_info.w2_scales,
+                    quant_info.w13_global_scale,
+                    quant_info.w2_global_scale,
+                    pf_topk_ids,
+                    topk_output.topk_weights,
+                    is_ep=is_ep,
+                )
+            )
 
     # Use a per-call workspace so captured graphs cannot alias Marlin's
     # inter-block reduction locks and deadlock during capture.
