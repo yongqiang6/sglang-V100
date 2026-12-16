@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QSAMTPSharedSparseIndices,
+    QwenSparseAttnBackend,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -33,6 +34,26 @@ class TestQSABackportCPU(CustomTestCase):
                 [9, 2, 5, 7, 0, 4, 1, 3, 10, 11, -1, -1],
             ],
         )
+
+    def test_fa2_graph_scratch_survives_larger_eager_batch(self):
+        backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+        backend._fa2_scratch = {}
+        backend._fa2_graph_scratch = {}
+        device = torch.device("cpu")
+        k_captured, _ = backend._get_fa2_scratch(
+            4096, 8, 256, torch.bfloat16, device, in_graph=True
+        )
+        old_ptr = k_captured.data_ptr()
+        old_storage = backend._fa2_graph_scratch[old_ptr]
+
+        k_eager, _ = backend._get_fa2_scratch(
+            8192, 8, 256, torch.bfloat16, device, in_graph=False
+        )
+        self.assertNotEqual(k_eager.data_ptr(), old_ptr)
+        self.assertIs(backend._fa2_graph_scratch[old_ptr], old_storage)
+        old_storage[0].fill_(1)
+        self.assertEqual(k_captured.abs().sum().item(), k_captured.numel())
+        self.assertEqual(k_eager.abs().sum().item(), 0)
 
 
 if __name__ == "__main__":
