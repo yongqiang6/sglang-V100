@@ -34,9 +34,10 @@ class TestFlashAttentionReturnLse(CustomTestCase):
                 enable_memory_saver=False,
             )
             req_pool = SimpleNamespace(
+                max_context_len=64,
                 req_to_token=torch.arange(1, 65, device="cuda", dtype=torch.int32).view(
                     1, -1
-                )
+                ),
             )
             runner = SimpleNamespace(
                 sliding_window_size=7,

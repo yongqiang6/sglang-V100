@@ -1,6 +1,7 @@
 """CPU regression cases for QSA fixes backported from upstream master."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -54,6 +55,30 @@ class TestQSABackportCPU(CustomTestCase):
         old_storage[0].fill_(1)
         self.assertEqual(k_captured.abs().sum().item(), k_captured.numel())
         self.assertEqual(k_eager.abs().sum().item(), 0)
+
+    def test_backend_uses_req_pool_row_width(self):
+        row_width = 262144 + 4 + 4
+        req_pool = SimpleNamespace(
+            max_context_len=row_width,
+            req_to_token=torch.zeros((2, row_width), dtype=torch.int32),
+        )
+        cfg = SimpleNamespace(
+            indexer_compress_ratio=4,
+            indexer_budget=2048,
+            indexer_kv_heads=1,
+        )
+        runner = SimpleNamespace(
+            token_to_kv_pool=None,
+            device=torch.device("cpu"),
+            model_config=SimpleNamespace(
+                context_len=262144, hf_text_config=cfg, hf_config=cfg
+            ),
+            req_to_token_pool=req_pool,
+        )
+
+        backend = QwenSparseAttnBackend(runner)
+
+        self.assertEqual(backend.max_context_len, row_width)
 
 
 if __name__ == "__main__":

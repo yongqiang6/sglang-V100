@@ -314,7 +314,7 @@ class TritonAttnBackend(AttentionBackend):
                 model_runner.token_to_kv_pool.start_layer
             ).shape[-1]
             self.swa_v_head_dim = None
-        self.max_context_len = model_runner.model_config.context_len
+        self.max_context_len = model_runner.req_to_token_pool.max_context_len
         self.device = model_runner.device
         self.device_core_count = get_device_core_count(model_runner.gpu_id)
         # Lean decode persistent-grid size (depends only on head architecture).
