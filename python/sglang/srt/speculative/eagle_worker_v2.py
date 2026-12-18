@@ -172,6 +172,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     # (init_attention_backends sets it); a class default, since unit-test harnesses
     # build workers without __init__.
     megakernel: Optional[eagle_megakernel.EagleMegakernel] = None
+    sm70_draft_top1_spec: Optional[tuple[int, int]] = None
 
     def __init__(
         self,
@@ -254,6 +255,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         self.init_token_map()
         self.init_lm_head()
+        from sglang.srt.speculative.sm70_draft_top1 import configure_draft_top1
+
+        self.sm70_draft_top1_spec = configure_draft_top1(
+            self.draft_runner,
+            topk=self.topk,
+            hot_token_id=self.hot_token_id,
+            rejection_sampling=get_spec().speculative_use_rejection_sampling,
+        )
 
         if get_spec().speculative_use_rejection_sampling:
             target_vocab_size = self.target_worker.model_config.vocab_size
@@ -865,7 +874,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                if self.sm70_draft_top1_spec is not None:
+                    from sglang.srt.speculative.sm70_draft_top1 import draft_top1
+
+                    topk_index = draft_top1(
+                        logits_output.next_token_logits, self.sm70_draft_top1_spec
+                    )
+                    topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+                    if draft_tokens_topk1 is not None:
+                        draft_tokens_topk1[:, i + 1].copy_(topk_index.flatten())
+                    forward_batch.positions.add_(1)
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -900,11 +919,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope:
                     forward_batch.mrope_positions.add_(1)
+                vocab_limit = (
+                    self.draft_runner.model_config.vocab_size
+                    if self.sm70_draft_top1_spec is not None
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    vocab_limit,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={vocab_limit}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1082,25 +1106,35 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             prefill_dsa_topk = self.dsa_extend_topk_buf[:bs].clone()
 
         # Assemble the next-iter draft spec_info from the extend output.
-        use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        probs = renorm_draft_probs(
-            logits_output.next_token_logits,
-            batch.sampling_info,
-            use_rejection_sampling,
-        )
-        if use_rejection_sampling:
-            topk_p, topk_index = fast_sample(
-                probs,
-                num_samples=1,
-                sampling_seed=batch.sampling_info.sampling_seed,
-                positions=batch.seq_lens,
+        if self.sm70_draft_top1_spec is not None:
+            from sglang.srt.speculative.sm70_draft_top1 import draft_top1
+
+            topk_index = draft_top1(
+                logits_output.next_token_logits, self.sm70_draft_top1_spec
             )
+            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+            draft_probs = None
         else:
-            topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+            use_rejection_sampling = get_spec().speculative_use_rejection_sampling
+            probs = renorm_draft_probs(
+                logits_output.next_token_logits,
+                batch.sampling_info,
+                use_rejection_sampling,
+            )
+            if use_rejection_sampling:
+                topk_p, topk_index = fast_sample(
+                    probs,
+                    num_samples=1,
+                    sampling_seed=batch.sampling_info.sampling_seed,
+                    positions=batch.seq_lens,
+                )
+            else:
+                topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+            draft_probs = probs if use_rejection_sampling else None
         return EagleDraftInput(
             topk_p=topk_p,
             topk_index=topk_index,
-            draft_probs=probs if use_rejection_sampling else None,
+            draft_probs=draft_probs,
             hidden_states=logits_output.hidden_states,
             bonus_tokens=next_token_ids,
             num_tokens_per_req=1,
@@ -1270,6 +1304,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # paths; the graph runner only moves the row selection before lm_head.
         if served_top1 is not None:
             ret_topk_p, ret_topk_index = served_top1
+            ret_draft_probs = None
+        elif self.sm70_draft_top1_spec is not None:
+            from sglang.srt.speculative.sm70_draft_top1 import draft_top1
+
+            ret_topk_index = draft_top1(
+                draft_logits_output.next_token_logits, self.sm70_draft_top1_spec
+            )
+            ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
             ret_draft_probs = None
         elif get_spec().speculative_use_rejection_sampling:
             ret_draft_probs, ret_topk_p, ret_topk_index = sample_draft_proposal(

@@ -35,10 +35,18 @@ def is_strict_greedy_batch(forward_batch: ForwardBatch) -> bool:
     if not envs.SGLANG_V100_GREEDY_TP_TOP1.get() or forward_batch.is_prefill_only:
         return False
     mode = forward_batch.forward_mode
-    if mode.is_target_verify() or not (mode.is_decode() or mode.is_extend()):
-        return False
     spec_algorithm = forward_batch.spec_algorithm
-    if spec_algorithm is not None and not spec_algorithm.is_none():
+    if mode.is_target_verify():
+        if spec_algorithm is None or not spec_algorithm.is_eagle():
+            return False
+        from sglang.srt.speculative.eagle_info import EagleVerifyInput
+
+        spec_info = forward_batch.spec_info
+        if not isinstance(spec_info, EagleVerifyInput) or spec_info.topk != 1:
+            return False
+    elif not (mode.is_decode() or mode.is_extend()):
+        return False
+    elif spec_algorithm is not None and not spec_algorithm.is_none():
         return False
     # MLP-sync padding slices the logits after the forward.
     if forward_batch.global_num_tokens_cpu is not None:

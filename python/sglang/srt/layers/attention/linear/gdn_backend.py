@@ -570,6 +570,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
     prefill_graph_metadata: Optional[GDNPrefillGraphMetadata] = None
+    # True when every target-verify layer wrote compact SM70 replay records.
+    _sm70_replay_verify_ok: bool = False
+    _sm70_replay_verify_ok_capture: bool = False
+    _sm70_replay_capturing: bool = False
+
+    def _mark_sm70_replay_verify(self, used: bool) -> None:
+        self._sm70_replay_verify_ok = self._sm70_replay_verify_ok and used
+        if self._sm70_replay_capturing:
+            self._sm70_replay_verify_ok_capture = self._sm70_replay_verify_ok
 
     def _create_kernel_dispatcher(self, backends):
         return GDNKernelDispatcher(backends.decode, backends.prefill, backends.verify)
@@ -597,6 +606,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         )
         self._use_strided_target_verify_qkv = False
+        self._sm70_replay_verify_ok = False
+        self._sm70_replay_verify_ok_capture = False
+        self._sm70_replay_capturing = False
         # A prefill batch never holds more requests than the pool.
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
@@ -734,11 +746,25 @@ class GDNAttnBackend(MambaAttnBackendBase):
         in_capture: bool = False,
     ):
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+        if in_capture:
+            self._sm70_replay_capturing = True
+            self._sm70_replay_verify_ok = (
+                forward_batch.forward_mode.is_target_verify()
+            )
+            self._sm70_replay_verify_ok_capture = self._sm70_replay_verify_ok
+        else:
+            self._sm70_replay_capturing = False
+            self._sm70_replay_verify_ok = (
+                forward_batch.forward_mode.is_target_verify()
+                and self._sm70_replay_verify_ok_capture
+            )
         self._init_target_verify_qkv_routing(forward_batch)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
+        self._sm70_replay_capturing = False
+        self._sm70_replay_verify_ok = forward_batch.forward_mode.is_target_verify()
         super().init_forward_metadata(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
@@ -1281,6 +1307,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 and mamba_pool.replayssm_cache_base is not None
                 and not mamba_pool.replayssm_is_kda
             )
+            if use_replayssm_fold or use_replayssm_spec:
+                self._mark_sm70_replay_verify(False)
 
         # Page-major envelope: the prefill kernels (CUDA causal_conv1d_fwd,
         # chunk_gated_delta_rule) write state back in place assuming a contiguous
@@ -1315,6 +1343,66 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
+            if (
+                retrieve_parent_token is None
+                and retrieve_next_token is None
+                and retrieve_next_sibling is None
+                and layer.num_q_heads == layer.num_k_heads
+                and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
+            ):
+                from sglang.kernels.ops.attention.linear import sm70_gdn_decode
+
+                if sm70_gdn_decode.can_verify_conv_mw(
+                    mixed_qkv,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    intermediate_conv_window_cache,
+                    layer.activation,
+                    a,
+                    b,
+                    layer.A_log,
+                    layer.dt_bias,
+                    ssm_states,
+                    cache_indices,
+                    intermediate_state_cache,
+                    intermediate_state_indices,
+                    layer.num_k_heads,
+                    layer.num_v_heads,
+                    batch_size,
+                    draft_token_num,
+                ):
+                    self._mark_sm70_replay_verify(
+                        sm70_gdn_decode.use_replay_ssm_for_verify(
+                            ssm_states,
+                            intermediate_state_cache,
+                            disable_state_update=True,
+                            T_step=draft_token_num,
+                        )
+                    )
+                    return sm70_gdn_decode.verify_conv_mw(
+                        mixed_qkv,
+                        conv_states,
+                        layer.conv_weights,
+                        layer.bias,
+                        intermediate_conv_window_cache,
+                        layer.activation,
+                        a,
+                        b,
+                        layer.A_log,
+                        layer.dt_bias,
+                        ssm_states,
+                        cache_indices,
+                        intermediate_state_cache,
+                        intermediate_state_indices,
+                        scale=layer.head_k_dim**-0.5,
+                        softplus_beta=1.0,
+                        softplus_threshold=20.0,
+                        H=layer.num_k_heads,
+                        HV=layer.num_v_heads,
+                        N=batch_size,
+                        T_step=draft_token_num,
+                    )
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)
@@ -1418,23 +1506,75 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     "recurrent target_verify fallback requires intermediate_ssm, "
                     "which is not allocated under --enable-linear-replayssm-spec"
                 )
-                core_attn_out = self.kernel_dispatcher.target_verify(
-                    A_log=layer.A_log,
-                    dt_bias=layer.dt_bias,
-                    q=query,
-                    k=key,
-                    v=value,
-                    a=a,
-                    b=b,
-                    ssm_states=ssm_states,
-                    cache_indices=cache_indices,
-                    query_start_loc=query_start_loc,
-                    intermediate_states_buffer=intermediate_state_cache,
-                    intermediate_state_indices=intermediate_state_indices,
-                    cache_steps=forward_batch.spec_info.draft_token_num,
-                    retrieve_parent_token=retrieve_parent_token,
-                    stable_rows=pp_spec_stable_rows_enabled(),
+                from sglang.kernels.ops.attention.linear import sm70_gdn_decode
+
+                use_sm70_verify = (
+                    retrieve_parent_token is None
+                    and self.kernel_dispatcher.verify_kernel
+                    is self.kernel_dispatcher.tree_verify_kernel
+                    and sm70_gdn_decode.can_verify(
+                        A_log=layer.A_log,
+                        a=a,
+                        dt_bias=layer.dt_bias,
+                        q=query,
+                        k=key,
+                        v=value,
+                        b=b,
+                        initial_state_source=ssm_states,
+                        initial_state_indices=cache_indices,
+                        intermediate_states_buffer=intermediate_state_cache,
+                        intermediate_state_indices=intermediate_state_indices,
+                        is_kda=False,
+                        retrieve_parent_token=retrieve_parent_token,
+                        cu_seqlens=query_start_loc,
+                    )
                 )
+                if use_sm70_verify:
+                    self._mark_sm70_replay_verify(
+                        sm70_gdn_decode.use_replay_ssm_for_verify(
+                            ssm_states,
+                            intermediate_state_cache,
+                            disable_state_update=True,
+                        )
+                    )
+                    core_attn_out = sm70_gdn_decode.verify(
+                        A_log=layer.A_log,
+                        a=a,
+                        dt_bias=layer.dt_bias,
+                        softplus_beta=1.0,
+                        softplus_threshold=20.0,
+                        q=query,
+                        k=key,
+                        v=value,
+                        b=b,
+                        initial_state_source=ssm_states,
+                        initial_state_indices=cache_indices,
+                        scale=None,
+                        use_qk_l2norm_in_kernel=True,
+                        cu_seqlens=query_start_loc,
+                        disable_state_update=True,
+                        intermediate_states_buffer=intermediate_state_cache,
+                        intermediate_state_indices=intermediate_state_indices,
+                    )
+                else:
+                    self._mark_sm70_replay_verify(False)
+                    core_attn_out = self.kernel_dispatcher.target_verify(
+                        A_log=layer.A_log,
+                        dt_bias=layer.dt_bias,
+                        q=query,
+                        k=key,
+                        v=value,
+                        a=a,
+                        b=b,
+                        ssm_states=ssm_states,
+                        cache_indices=cache_indices,
+                        query_start_loc=query_start_loc,
+                        intermediate_states_buffer=intermediate_state_cache,
+                        intermediate_state_indices=intermediate_state_indices,
+                        cache_steps=forward_batch.spec_info.draft_token_num,
+                        retrieve_parent_token=retrieve_parent_token,
+                        stable_rows=pp_spec_stable_rows_enabled(),
+                    )
         else:
             g, beta = self._prefill_gates(layer, a, b)
             h_track_buf = None

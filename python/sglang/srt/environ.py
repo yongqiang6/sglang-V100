@@ -1300,6 +1300,13 @@ class Envs:
     # Native SM70 CUDA GDN packed decode (1..8 rows) and MTP target verify;
     # other shapes and dtypes keep the Triton kernels.
     SGLANG_SM70_CUDA_GDN_DECODE = EnvBool(True)
+    # Fused conv1d + GDN target verify for up to four requests and steps.
+    SGLANG_SM70_GDN_VERIFY_CONV_MW = EnvBool(True)
+    # Store compact replay records during GDN target verify and replay them on
+    # commit instead of writing full per-step SSM snapshots.
+    SGLANG_SM70_GDN_REPLAY_SSM = EnvBool(True)
+    # Exchange only each TP shard's top-1 draft token for native Qwen4 MTP.
+    SGLANG_SM70_MTP_LOCAL_TOP1 = EnvBool(False)
     # Rows per launch of the HC mix row kernels, 7 to 16. Measured on V100 at
     # 4 requests x 4 draft tokens: 8 us per row and mix at 4 rows, 10 at 16.
     SGLANG_SM70_HC_MIX_LAUNCH_ROWS = EnvInt(7)

@@ -37,6 +37,7 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
+from sglang.srt.utils.common import is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import GrammarMask
@@ -639,40 +640,62 @@ def eagle_sample(
     bs = len(batch.seq_lens)
     sampling_info = batch.sampling_info
     next_token_logits = logits_output.next_token_logits
+    if next_token_logits is not None:
+        sanitize_nan_logits(next_token_logits, "verify: target model logits")
 
-    sanitize_nan_logits(next_token_logits, "verify: target model logits")
-
-    # Apply penalty
-    # This is a relaxed version of penalties for speculative decoding.
-    if sampling_info.acc_additive_penalties is not None:
-        next_token_logits.add_(
-            torch.repeat_interleave(
-                sampling_info.acc_additive_penalties,
-                verify_input.draft_token_num,
-                dim=0,
+        # Apply penalty
+        # This is a relaxed version of penalties for speculative decoding.
+        if sampling_info.acc_additive_penalties is not None:
+            next_token_logits.add_(
+                torch.repeat_interleave(
+                    sampling_info.acc_additive_penalties,
+                    verify_input.draft_token_num,
+                    dim=0,
+                )
             )
-        )
-    if sampling_info.acc_scaling_penalties is not None:
-        apply_scaling_penalties(
-            next_token_logits,
-            torch.repeat_interleave(
-                sampling_info.acc_scaling_penalties, verify_input.draft_token_num, dim=0
-            ),
-        )
-    if sampling_info.logit_bias is not None:
-        next_token_logits.add_(
-            torch.repeat_interleave(
-                sampling_info.logit_bias, verify_input.draft_token_num, dim=0
+        if sampling_info.acc_scaling_penalties is not None:
+            apply_scaling_penalties(
+                next_token_logits,
+                torch.repeat_interleave(
+                    sampling_info.acc_scaling_penalties,
+                    verify_input.draft_token_num,
+                    dim=0,
+                ),
             )
-        )
+        if sampling_info.logit_bias is not None:
+            next_token_logits.add_(
+                torch.repeat_interleave(
+                    sampling_info.logit_bias, verify_input.draft_token_num, dim=0
+                )
+            )
 
-    # Apply grammar mask if provided
-    if grammar_mask is not None:
-        grammar_mask.apply(next_token_logits)
+        # Apply grammar mask if provided
+        if grammar_mask is not None:
+            grammar_mask.apply(next_token_logits)
+    elif (
+        logits_output.greedy_token_ids is None
+        or not sampling_info.is_all_greedy
+        or grammar_mask is not None
+        or sampling_info.acc_additive_penalties is not None
+        or sampling_info.acc_scaling_penalties is not None
+        or sampling_info.logit_bias is not None
+        or (
+            watermark_state is not None
+            and sampling_info.has_watermark_candidates
+        )
+    ):
+        raise ValueError(
+            "verify requires next_token_logits unless greedy_token_ids "
+            "was produced for an all-greedy batch"
+        )
 
     watermark_context_hashes = None
     watermark_selected = None
     if watermark_state is not None and sampling_info.has_watermark_candidates:
+        if next_token_logits is None:
+            raise ValueError(
+                "verify watermark forcing requires next_token_logits"
+            )
         if batch.return_logprob:
             # compute_spec_logprobs reads logits_output after verify.
             next_token_logits = next_token_logits.clone()
@@ -711,7 +734,11 @@ def eagle_sample(
             )
 
     candidates = verify_input.draft_token.reshape(bs, verify_input.draft_token_num)
-    predict_shape = list(next_token_logits.shape)[:-1]
+    predict_shape = (
+        list(next_token_logits.shape)[:-1]
+        if next_token_logits is not None
+        else list(logits_output.greedy_token_ids.shape)
+    )
     predict, accept_index, num_correct_drafts, verify_out = _verify_outputs(
         rows=math.prod(predict_shape),
         bs=bs,
@@ -730,7 +757,10 @@ def eagle_sample(
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
     ):
-        target_predict = sampling_argmax(next_token_logits)
+        if next_token_logits is not None:
+            target_predict = sampling_argmax(next_token_logits)
+        else:
+            target_predict = logits_output.greedy_token_ids
         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
         predict, accept_index, num_correct_drafts = verify_tree_greedy_func(
             predicts=predict,  # mutable
@@ -903,9 +933,14 @@ def eagle_sample(
 
             # Use target argmax as the synthetic bonus for non-greedy requests.
             if target_predict is None or sparse_bonus_argmax:
-                target_predict = sampling_argmax(next_token_logits).reshape(
-                    bs, verify_input.draft_token_num
-                )
+                if next_token_logits is not None:
+                    target_predict = sampling_argmax(next_token_logits).reshape(
+                        bs, verify_input.draft_token_num
+                    )
+                else:
+                    target_predict = logits_output.greedy_token_ids.reshape(
+                        bs, verify_input.draft_token_num
+                    )
         if simulated_acc_len is not None:
             accept_index = generate_simulated_accept_index_device(
                 accept_index=accept_index,
@@ -980,8 +1015,27 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
-    cur_kv_lens_cpu = torch.tensor(cur_kv_lens, dtype=torch.int32, device="cpu")
-    nxt_kv_lens_cpu = torch.tensor(nxt_kv_lens, dtype=torch.int32, device="cpu")
+    # A contiguous 4-slot pinned ring keeps both lengths on one async HtoD
+    # copy instead of two synchronous pageable copies per decode step.
+    bs = len(cur_kv_lens)
+    pin_buf = batch.req_to_token_pool._eagle_kv_lens_pin
+    if pin_buf is None or pin_buf.shape[1] < 2 * bs:
+        cap = max(bs, 256)
+        pin_buf = torch.empty(
+            (4, 2 * cap),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=_is_cuda and is_pin_memory_available(),
+        )
+        batch.req_to_token_pool._eagle_kv_lens_pin = pin_buf
+        batch.req_to_token_pool._eagle_kv_lens_pin_slot = 0
+    slot = batch.req_to_token_pool._eagle_kv_lens_pin_slot & 3
+    batch.req_to_token_pool._eagle_kv_lens_pin_slot = slot + 1
+    pair_cpu = pin_buf[slot, : 2 * bs]
+    cur_kv_lens_cpu = pair_cpu[:bs]
+    nxt_kv_lens_cpu = pair_cpu[bs:]
+    cur_kv_lens_cpu.copy_(torch.tensor(cur_kv_lens, dtype=torch.int32))
+    nxt_kv_lens_cpu.copy_(torch.tensor(nxt_kv_lens, dtype=torch.int32))
 
     # Mirrorless opt-out: publish the host-side max of the page-aligned
     # kv_allocated_len (>= committed + alloc reserve, so it upper-bounds
@@ -1006,8 +1060,9 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
 
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
-    cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-    nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+    pair_dev = pair_cpu.to(device=batch.device, non_blocking=True)
+    cur_kv_lens_device = pair_dev[:bs]
+    nxt_kv_lens_device = pair_dev[bs:]
     tree_cache = batch.tree_cache
     req_to_token_pool = batch.req_to_token_pool
     req_pool_indices = batch.req_pool_indices

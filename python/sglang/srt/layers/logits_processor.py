@@ -559,6 +559,8 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        # Draft top-1 shards keep FP16 rank-local logits without gathering.
+        self._sm70_keep_fp16_local_logits = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -1457,6 +1459,8 @@ class LogitsProcessor(nn.Module):
         use_buffer: bool = True,
         softcap: Optional[float] = None,
     ) -> torch.Tensor:
+        if self._sm70_keep_fp16_local_logits and logits.dtype == torch.float16:
+            return logits[:, : self.vocab_size]
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
         if logits is logits_buffer and softcap is None:
             return logits

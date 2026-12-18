@@ -397,6 +397,9 @@ class ReqToTokenPool:
     state: Optional[StateStorage] = None
     # Whether a row names its request's state slot (the hybrid tables).
     holds_state_slots: bool = False
+    # Pinned host ring buffer for speculative decode KV lengths.
+    _eagle_kv_lens_pin: Optional[torch.Tensor] = None
+    _eagle_kv_lens_pin_slot: int = 0
 
     def __init__(
         self,
@@ -425,6 +428,8 @@ class ReqToTokenPool:
         self.free_slots = list(range(1, self._alloc_size))
         self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)
         self._aux_cache: Any = None
+        self._eagle_kv_lens_pin = None
+        self._eagle_kv_lens_pin_slot = 0
 
     def write(self, indices, values):
         self.req_to_token[indices] = values

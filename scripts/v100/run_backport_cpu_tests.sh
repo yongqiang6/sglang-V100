@@ -29,6 +29,7 @@ tests=(
     "test/registered/unit/model_loader/test_default_model_loader.py"
     "test/registered/unit/layers/test_v100_branch_backport_cpu.py"
     "test/registered/unit/layers/test_sm70_decode_fusions.py"
+    "test/registered/unit/spec/test_sm70_mtp_rank4_cpu.py"
     "test/registered/unit/layers/quantization/test_sm70_marlin_v100.py"
 )
 

@@ -1668,6 +1668,47 @@ class HybridLinearAttnBackend(AttentionBackend):
             )
             return
 
+        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+
+        if (
+            isinstance(self.linear_attn_backend, GDNAttnBackend)
+            and self.linear_attn_backend._sm70_replay_verify_ok
+        ):
+            from sglang.kernels.ops.attention.linear import sm70_gdn_decode
+
+            if (
+                len(mamba_caches.conv) != 1
+                or len(mamba_caches.intermediate_conv_window) != 1
+            ):
+                raise RuntimeError(
+                    "SM70 ReplaySSM commit requires one GDN conv state pair"
+                )
+            if not sm70_gdn_decode.mamba_state_replay_commit_all(
+                ssm_dst=mamba_caches.temporal,
+                ssm_src=mamba_caches.intermediate_ssm,
+                conv_dst=mamba_caches.conv[0],
+                conv_src=mamba_caches.intermediate_conv_window[0],
+                state_indices=state_indices_tensor,
+                step_or_commit=last_correct_step_indices,
+                track_indices=mamba_track_indices,
+                track_step_or_pre=mamba_steps_to_track,
+                mamba_track_interval=0,
+                from_commit_lens=False,
+                src_indices_raw=src_indices_raw,
+            ):
+                raise RuntimeError(
+                    "SM70 ReplaySSM verify wrote compact records but commit "
+                    "rejected the state layout"
+                )
+            self._update_ple_state_after_mtp_verify(
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+                src_indices_raw,
+            )
+            return
+
         scatter_mamba_states_after_mtp_verify(
             mamba_caches,
             state_indices_tensor,

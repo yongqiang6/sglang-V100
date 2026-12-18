@@ -666,7 +666,11 @@ def run_eagle_verify(
     # they skip the c128 cleanup below, so not for a KV pool that needs it.
     post = (
         None
-        if post_verify_graphs is None or clears_c128
+        if (
+            post_verify_graphs is None
+            or clears_c128
+            or logits_output.next_token_logits is None
+        )
         else post_verify_graphs.run(
             batch=batch,
             verify_input=verify_input,
@@ -717,8 +721,9 @@ def run_eagle_verify(
         )
 
     # Sample
-    maybe_detect_nan(logits_output.next_token_logits, "verify: target model logits")
-    maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
+    if logits_output.next_token_logits is not None:
+        maybe_detect_nan(logits_output.next_token_logits, "verify: target model logits")
+        maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
     (
         predict,
         accept_lens,

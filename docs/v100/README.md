@@ -427,7 +427,32 @@ hooks in upstream's restructured code:
   verify (draft chains with per-step FP16 state snapshots), replacing the
   Triton GDN decode and verify kernels at the exact layouts. Tree verify,
   masked/ring writes, non-FP16 states and other wide shapes stay on Triton.
-  `SGLANG_SM70_CUDA_GDN_DECODE=0` restores the Triton paths.
+  `SGLANG_SM70_CUDA_GDN_DECODE=0` restores the Triton paths. Target verify
+  now slices the padded intermediate-index table to the request count it
+  indexes; without that, the real GDN verify path missed the SM70 kernel.
+- GDN v6 verify fusions (`SGLANG_SM70_GDN_VERIFY_CONV_MW`,
+  `SGLANG_SM70_GDN_REPLAY_SSM`, both on by default): for linear chains of one
+  to four requests and one to four draft tokens with FP16 state, a multi-CTA
+  kernel fuses conv1d, the per-step conv-window cache and the GDN verify,
+  removing the Triton conv update launch per layer. Verify writes 1 KiB
+  compact FP32 records per step instead of full FP16 state snapshots; commit
+  replays them with the exact FP16 rounding sequence into the accepted slot
+  (plus the interval-crossing track slot) and copies the accepted conv window
+  through the deduplicated view strides. Tree verify, other state dtypes,
+  other shapes and ReplaySSM ring modes keep the Triton paths and full
+  snapshots.
+- MTP draft preparation: `qwen4_exp_mtp.py` routes the bias-free FP16
+  `fc_embedding` and `fc_hidden` projections through `sm70_dense_gemv`, and
+  `eagle_prepare_for_decode` stages both page-aligned KV length vectors
+  through one contiguous 4-slot pinned host ring buffer and one async copy
+  instead of two synchronous pageable copies.
+- MTP local top-1 (`speculative/sm70_draft_top1.py`, opt-in with
+  `SGLANG_SM70_MTP_LOCAL_TOP1=1`): for native Qwen4 MTP with ordinary TP,
+  `topk=1`, the full vocabulary and no rejection sampling, the draft LM head
+  keeps FP16 rank-local logits and exchanges only each rank's best (logit,
+  global id) pair, then picks the lowest id on ties. This port uses the
+  existing TP all-gather exchange; the fork's NVLink P2P variant is not
+  available in this tree.
 - The PLE gate/value kernel's FP16 branch, which reproduces eager FP16
   rounding, on SM70 only (BF16 code generation is unchanged).
 
@@ -448,8 +473,10 @@ Two smaller pieces from the fork:
   processor), each TP rank exchanges its best (logit, token id) pair instead
   of all-gathering the vocabulary logits. The result is the exact argmax, with
   the lowest id on ties. It runs on eager steps only, never inside a CUDA
-  graph, and not under speculative decoding, so an MTP deployment with CUDA
-  graphs never takes it.
+  graph. Target verify of EAGLE/MTP `topk=1` chains also takes it, since
+  verification only needs the target argmax; `eagle_sample` then commits the
+  returned ids without materializing logits. Trees, other speculative
+  algorithms, sampling batches and graph replays keep the full-logits path.
 
 Verify steps of two to seven rows stay on these paths in one launch: the
 few-row GEMM, the hyper-connection mix and inject gates, the GDN projections
@@ -569,6 +596,23 @@ Done without V100 hardware:
 - MTP shard selection: `test_default_model_loader.py` covers index filtering,
   missing-required-shard failure, `Source` propagation and both the normal and
   prefetch-resolved weight iterator paths on CPU.
+- Rank 4 MTP/verify/GDN fusions: the JIT module builds through the local GPU
+  loader and the new kernels were checked against the full-snapshot path on
+  local GPU: compact ReplaySSM records replay bit-exactly into main and track
+  SSM slots for one, two and four requests, conv-window copy matches both
+  dense and deduplicated strides, `verify_conv_mw` matches the separate
+  conv+verify path to FP16 rounding for both multi-CTA and u4 launches, and
+  `src_indices_raw` maps to the right source row. `test_sm70_decode_fusions.py`
+  and `test_sm70_mtp_rank4_cpu.py` cover the dispatch gates, wrapper argument
+  forwarding, pinned-ring reuse and greedy/local top-1 selection on CPU. Not
+  run on a V100 in this tree.
+- Rank 4 pieces left out: direct QSA block indices (width 512) and cached
+  `_mtp_prune_row_indices` depend on the grouped QSA prefill and stage-boundary
+  row selection that this tree does not have; NVLink P2P sparse TP verify and
+  `local_top1_f16` need the NV2 P2P module; MTP branch-sharded HC needs the
+  branch-sharded HC path; upstream already has the `seq_lens_cpu=None`
+  pass-through, fused QSA output gate, topk-1 chain constants and single-launch
+  replay metadata that superseded `mamba_replay_metadata`.
 - Step 6: in the Triton interpreter, FP16-state chain verify equals T
   sequential decodes bit for bit (23.6% of outputs differ without the reload),
   and the SM70 BV=8 verify launch equals BV=32

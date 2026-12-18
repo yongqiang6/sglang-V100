@@ -144,6 +144,55 @@ def _can_verify(inputs=None, **overrides):
     )
 
 
+def _conv_mw_inputs(N=1, T=4, H=4, HV=12, slots=3, inter_slots=3, steps=4):
+    dim = (2 * H + HV) * 128
+    return {
+        "raw_qkv": _CudaTensor(N * T, dim),
+        "conv_states": _CudaTensor(slots, dim, 3),
+        "conv_w": _CudaTensor(dim, 4),
+        "conv_bias": _CudaTensor(dim),
+        "inter_conv_window": _CudaTensor(inter_slots, steps, dim, 3),
+        "activation": "silu",
+        "a": _CudaTensor(N * T, HV),
+        "b": _CudaTensor(N * T, HV),
+        "A_log": _CudaTensor(HV, dtype=torch.float32),
+        "dt_bias": _CudaTensor(HV, dtype=torch.float32),
+        "ssm_states": _CudaTensor(slots, HV, 128, 128),
+        "cache_indices": _CudaTensor(N, dtype=torch.int32),
+        "inter_ssm": _CudaTensor(inter_slots, steps, HV, 128, 128),
+        "inter_indices": _CudaTensor(N, dtype=torch.int32),
+        "H": H,
+        "HV": HV,
+        "N": N,
+        "T_step": T,
+    }
+
+
+def _can_conv_mw(inputs=None, **overrides):
+    values = _conv_mw_inputs() if inputs is None else dict(inputs)
+    values.update(overrides)
+    return sm70_gdn_decode.can_verify_conv_mw(
+        values["raw_qkv"],
+        values["conv_states"],
+        values["conv_w"],
+        values["conv_bias"],
+        values["inter_conv_window"],
+        values["activation"],
+        values["a"],
+        values["b"],
+        values["A_log"],
+        values["dt_bias"],
+        values["ssm_states"],
+        values["cache_indices"],
+        values["inter_ssm"],
+        values["inter_indices"],
+        values["H"],
+        values["HV"],
+        values["N"],
+        values["T_step"],
+    )
+
+
 class TestSm70DecodeFusionGates(CustomTestCase):
     def test_dense_linear_takes_only_measured_bias_free_aligned_shapes(self):
         x1, x4 = _CudaTensor(1, 2560), _CudaTensor(4, 2560)
@@ -993,6 +1042,374 @@ class TestSm70DecodeFusionGates(CustomTestCase):
         for label, accepted in rejected.items():
             self.assertFalse(accepted, label)
 
+    def test_sm70_cuda_gdn_verify_accepts_longer_index_tables(self):
+        """Target verify receives the padded intermediate-index table, so the
+        gate must allow tables longer than the request count and the wrapper
+        must slice them to the batch the kernel indexes."""
+        with _on_sm70():
+            self.assertTrue(
+                _can_verify(
+                    initial_state_indices=_CudaTensor(4, dtype=torch.int32),
+                    intermediate_state_indices=_CudaTensor(4, dtype=torch.int32),
+                )
+            )
+            self.assertFalse(
+                _can_verify(
+                    intermediate_state_indices=_CudaTensor(4, 2, dtype=torch.int32)
+                )
+            )
+        calls = []
+
+        class Module:
+            def verify(self, *args):
+                calls.append(args)
+
+        h, hv, slots = 4, 12, 3
+        tokens = 2
+        q = torch.empty(1, tokens, h, 128, dtype=torch.float16)
+        k = torch.empty_like(q)
+        v = torch.empty(1, tokens, hv, 128, dtype=torch.float16)
+        a = torch.empty(tokens, hv, dtype=torch.float16)
+        b = torch.empty_like(a)
+        A_log = torch.empty(hv, dtype=torch.float32)
+        dt_bias = torch.empty(hv, dtype=torch.float32)
+        state = torch.empty(slots, hv, 128, 128, dtype=torch.float16)
+        h0 = torch.zeros(4, dtype=torch.int32)
+        cu = torch.tensor([0, tokens], dtype=torch.int32)
+        inter = torch.empty(slots, tokens, hv, 128, 128, dtype=torch.float16)
+        inter_idx = torch.zeros(4, dtype=torch.int32)
+        with patch.object(sm70_gdn_decode, "_module", lambda: Module()):
+            sm70_gdn_decode.verify(
+                A_log,
+                a,
+                dt_bias,
+                1.0,
+                20.0,
+                q,
+                k,
+                v,
+                b,
+                state,
+                h0,
+                cu_seqlens=cu,
+                disable_state_update=True,
+                intermediate_states_buffer=inter,
+                intermediate_state_indices=inter_idx,
+            )
+        self.assertEqual(calls[0][8].shape, (1,))
+        self.assertEqual(calls[0][11].shape, (1,))
+        self.assertIs(calls[0][8].dtype, torch.int32)
+        self.assertIs(calls[0][11].dtype, torch.int32)
+
+    def test_sm70_cuda_gdn_verify_replay_gate(self):
+        """Compact replay records require an FP16 SM70 state and 16-byte aligned
+        intermediate slots; every other state layout keeps full snapshots."""
+        state = _CudaTensor(3, 12, 128, 128)
+        inter = _CudaTensor(3, 4, 12, 128, 128)
+        with _on_sm70():
+            self.assertTrue(
+                sm70_gdn_decode.use_replay_ssm_for_verify(state, inter, T_step=4)
+            )
+            self.assertFalse(
+                sm70_gdn_decode.use_replay_ssm_for_verify(
+                    state, inter, disable_state_update=False
+                )
+            )
+            self.assertFalse(
+                sm70_gdn_decode.use_replay_ssm_for_verify(
+                    state, inter, T_step=5
+                )
+            )
+            with envs.SGLANG_SM70_GDN_REPLAY_SSM.override(False):
+                self.assertFalse(
+                    sm70_gdn_decode.use_replay_ssm_for_verify(state, inter)
+                )
+            self.assertFalse(
+                sm70_gdn_decode.use_replay_ssm_for_verify(
+                    state, _CudaTensor(3, 4, 12, 128, 128, dtype=torch.bfloat16)
+                )
+            )
+            self.assertFalse(
+                sm70_gdn_decode.use_replay_ssm_for_verify(
+                    _CudaTensor(3, 12, 128, 128, dtype=torch.bfloat16), inter
+                )
+            )
+            self.assertFalse(
+                sm70_gdn_decode.use_replay_ssm_for_verify(
+                    state, _CudaTensor(3, 4, 12, 128, 128, offset=2)
+                )
+            )
+            self.assertFalse(
+                sm70_gdn_decode.use_replay_ssm_for_verify(
+                    state, _CudaTensor(3, 4, 10, 128, 128)
+                )
+            )
+            self.assertFalse(
+                sm70_gdn_decode.use_replay_ssm_for_verify(
+                    state, _CudaTensor(3, 4, 12, 128, 128, dtype=torch.float32)
+                )
+            )
+        with _on_sm70(False):
+            self.assertFalse(
+                sm70_gdn_decode.use_replay_ssm_for_verify(state, inter)
+            )
+
+    def test_sm70_cuda_gdn_conv_mw_gate(self):
+        """The fused conv+verify kernel admits only its four-request FP16 chain
+        layout and falls back for every other shape or mode."""
+        with _on_sm70():
+            self.assertTrue(_can_conv_mw())
+            self.assertTrue(
+                _can_conv_mw(_conv_mw_inputs(N=4, T=2), conv_bias=None)
+            )
+            rejected = {
+                "five requests": _can_conv_mw(_conv_mw_inputs(N=5)),
+                "five steps": _can_conv_mw(_conv_mw_inputs(T=5)),
+                "activation": _can_conv_mw(activation="gelu"),
+                "qkv width": _can_conv_mw(
+                    raw_qkv=_CudaTensor(4, (2 * 4 + 12) * 128 - 128)
+                ),
+                "conv state shape": _can_conv_mw(
+                    conv_states=_CudaTensor(3, 2560, 4)
+                ),
+                "conv weight stride": _can_conv_mw(
+                    conv_w=_CudaTensor(2560, 4, contiguous=False)
+                ),
+                "conv weight align": _can_conv_mw(
+                    conv_w=_CudaTensor(2560, 4, offset=2)
+                ),
+                "bias dtype": _can_conv_mw(
+                    conv_bias=_CudaTensor(2560, dtype=torch.bfloat16)
+                ),
+                "window short": _can_conv_mw(
+                    inter_conv_window=_CudaTensor(3, 3, 2560, 3)
+                ),
+                "a layout": _can_conv_mw(a=_CudaTensor(1, 4, 10)),
+                "state dtype": _can_conv_mw(
+                    ssm_states=_CudaTensor(3, 12, 128, 128, dtype=torch.bfloat16)
+                ),
+                "inter steps": _can_conv_mw(
+                    inter_conv_window=_CudaTensor(3, 4, 2560, 3),
+                    inter_ssm=_CudaTensor(3, 3, 12, 128, 128),
+                ),
+                "inter slots": _can_conv_mw(
+                    inter_conv_window=_CudaTensor(2, 4, 2560, 3),
+                ),
+                "index short": _can_conv_mw(
+                    cache_indices=_CudaTensor(0, dtype=torch.int32)
+                ),
+                "index dtype": _can_conv_mw(
+                    inter_indices=_CudaTensor(1, dtype=torch.int64)
+                ),
+            }
+            with envs.SGLANG_SM70_GDN_VERIFY_CONV_MW.override(False):
+                rejected["disabled"] = _can_conv_mw()
+            with envs.SGLANG_SM70_CUDA_GDN_DECODE.override(False):
+                rejected["gdn disabled"] = _can_conv_mw()
+        with _on_sm70(False):
+            rejected["not SM70"] = _can_conv_mw()
+        for label, accepted in rejected.items():
+            self.assertFalse(accepted, label)
+
+    def test_sm70_cuda_gdn_conv_mw_wrapper_arguments(self):
+        """The conv+verify wrapper allocates the backend output shape, trims
+        padded index tables and forwards the replay mode."""
+        calls = []
+
+        class Module:
+            def verify_conv_mw(self, *args):
+                calls.append(args)
+
+        N, T, H, HV, dim = 2, 3, 4, 12, (2 * 4 + 12) * 128
+        raw = torch.empty(N * T, dim, dtype=torch.float16)
+        conv_states = torch.empty(3, dim, 3, dtype=torch.float16)
+        conv_w = torch.empty(dim, 4, dtype=torch.float16)
+        conv_bias = torch.empty(dim, dtype=torch.float16)
+        inter_conv = torch.empty(3, T, dim, 3, dtype=torch.float16)
+        a = torch.empty(N * T, HV, dtype=torch.float16)
+        b = torch.empty_like(a)
+        A_log = torch.empty(HV, dtype=torch.float32)
+        dt_bias = torch.empty(HV, dtype=torch.float32)
+        ssm = torch.empty(3, HV, 128, 128, dtype=torch.float16)
+        cache_idx = torch.zeros(6, dtype=torch.int32)
+        inter_ssm = torch.empty(3, T, HV, 128, 128, dtype=torch.float16)
+        inter_idx = torch.zeros(6, dtype=torch.int32)
+        with (
+            patch.object(sm70_gdn_decode, "_module", lambda: Module()),
+            patch.object(
+                sm70_gdn_decode,
+                "use_replay_ssm_for_verify",
+                lambda *a, **k: True,
+            ),
+        ):
+            out = sm70_gdn_decode.verify_conv_mw(
+                raw,
+                conv_states,
+                conv_w,
+                conv_bias,
+                inter_conv,
+                "silu",
+                a,
+                b,
+                A_log,
+                dt_bias,
+                ssm,
+                cache_idx,
+                inter_ssm,
+                inter_idx,
+                scale=0.125,
+                softplus_beta=1.0,
+                softplus_threshold=20.0,
+                H=H,
+                HV=HV,
+                N=N,
+                T_step=T,
+            )
+        args = calls[0]
+        self.assertEqual(tuple(out.shape), (1, N * T, HV, 128))
+        self.assertIs(out.dtype, torch.float16)
+        self.assertEqual(tuple(args[10].shape), (N,))
+        self.assertEqual(tuple(args[12].shape), (N,))
+        self.assertEqual(args[17:], (N, T, H, HV, True, True))
+
+    def test_sm70_cuda_gdn_replay_commit_gate_and_dispatch(self):
+        """Replay commit accepts strided dedup conv windows and slices longer
+        index tables; unsupported layouts refuse the launch."""
+        calls = []
+
+        class Module:
+            def mamba_state_replay_commit_all(self, *args):
+                calls.append(args)
+
+        L, dim = 2, (2 * 4 + 12) * 128
+        ssm_dst = _CudaTensor(L, 5, 12, 128, 128)
+        ssm_src = _CudaTensor(L, 3, 4, 12, 128, 128)
+        conv_dst = _CudaTensor(L, 5, dim, 3)
+        # Dedup window view strides: (layer, slot, step, dim, win).
+        conv_src = _CudaTensor(
+            L,
+            3,
+            4,
+            dim,
+            3,
+            contiguous=False,
+            strides=(
+                3 * dim * 6,
+                dim * 6,
+                1,
+                6,
+                1,
+            ),
+        )
+        state_idx = _CudaTensor(4, dtype=torch.int32)
+        step = _CudaTensor(4, dtype=torch.int32)
+        track_idx = _CudaTensor(4, dtype=torch.int32)
+        track_step = _CudaTensor(4, dtype=torch.int32)
+        with _on_sm70(), patch.object(sm70_gdn_decode, "_module", lambda: Module()):
+            accepted = sm70_gdn_decode.mamba_state_replay_commit_all(
+                ssm_dst,
+                ssm_src,
+                conv_dst,
+                conv_src,
+                state_idx,
+                step,
+                track_idx,
+                track_step,
+            )
+            self.assertTrue(accepted)
+            self.assertEqual(len(calls), 1)
+            self.assertIs(calls[0][4], state_idx)
+            bad_track = sm70_gdn_decode.mamba_state_replay_commit_all(
+                ssm_dst, ssm_src, conv_dst, conv_src, state_idx, step,
+                track_idx, None,
+            )
+            self.assertFalse(bad_track)
+            bad_conv = sm70_gdn_decode.mamba_state_replay_commit_all(
+                ssm_dst,
+                ssm_src,
+                _CudaTensor(
+                    L, 5, dim, 3, contiguous=False, strides=(5 * dim * 3, dim * 3, 4, 1)
+                ),
+                conv_src,
+                state_idx,
+                step,
+            )
+            self.assertFalse(bad_conv)
+            with envs.SGLANG_SM70_GDN_REPLAY_SSM.override(False):
+                self.assertFalse(
+                    sm70_gdn_decode.mamba_state_replay_commit_all(
+                        ssm_dst, ssm_src, conv_dst, conv_src, state_idx, step
+                    )
+                )
+        with _on_sm70(False):
+            self.assertFalse(
+                sm70_gdn_decode.mamba_state_replay_commit_all(
+                    ssm_dst, ssm_src, conv_dst, conv_src, state_idx, step
+                )
+            )
+
+    def test_sm70_mtp_linear_dispatch(self):
+        """MTP pre-fusion projections use the SM70 FP16 GEMV for contiguous
+        CUDA FP16 inputs and keep the fallback for bias or unsupported shapes."""
+        from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
+
+        class FakeX:
+            is_cuda = True
+            dtype = torch.float16
+            shape = (2, 4, 2560)
+
+            def __init__(self):
+                self.reshape_calls = []
+
+            def reshape(self, *shape):
+                self.reshape_calls.append(shape)
+                return self
+
+            def is_contiguous(self):
+                return True
+
+        class Linear:
+            bias = None
+            weight = _CudaTensor(320, 2560)
+
+            def __call__(self, value):
+                return "fallback"
+
+        x = FakeX()
+        seen = {}
+        with (
+            patch.object(sm70_dense_gemv, "supported", lambda a, b: True),
+            patch.object(
+                sm70_dense_gemv,
+                "linear",
+                lambda a, w: (seen.setdefault("x", a), torch.zeros(8, 320))[1],
+            ),
+        ):
+            got = Qwen4ExpForCausalLMMTP._sm70_fp16_linear(object(), x, Linear())
+        self.assertEqual(tuple(got.shape), (2, 4, 320))
+        self.assertEqual(x.reshape_calls, [(-1, 2560)])
+        self.assertIs(seen["x"], x)
+
+        called = {}
+
+        class BiasLinear(Linear):
+            bias = _CudaTensor(320)
+
+            def __call__(self, value):
+                called["value"] = value
+                return "fallback"
+
+        self.assertEqual(
+            Qwen4ExpForCausalLMMTP._sm70_fp16_linear(object(), x, BiasLinear()),
+            "fallback",
+        )
+        self.assertIs(called["value"], x)
+        with patch.object(sm70_dense_gemv, "supported", lambda a, b: False):
+            self.assertEqual(
+                Qwen4ExpForCausalLMMTP._sm70_fp16_linear(object(), x, Linear()),
+                "fallback",
+            )
+
     def test_sm70_cuda_gdn_wrappers_forward_arguments(self):
         """The wrappers pass the inferred head config, state layout and
         target-verify flags through to the JIT module."""
@@ -1064,7 +1481,7 @@ class TestSm70DecodeFusionGates(CustomTestCase):
         self.assertEqual(tuple(result.shape), tuple(v.shape))
         self.assertAlmostEqual(args[13], 128**-0.5)
         self.assertEqual(
-            args[14:], (1.0, 20.0, 1, tokens, h, hv, True, True, True)
+            args[14:], (1.0, 20.0, 1, tokens, h, hv, True, True, True, False)
         )
 
     def test_sm70_cuda_gdn_hooks_short_circuit_triton(self):
