@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from sglang.kernels.numerics import round_bf16_to_fp32
 
@@ -216,7 +217,14 @@ def _qwen4_verify_conv_finish_kernel(
     conv = tl.load(
         conv_ptr + (req * CHANNELS + channel) * WIDTH + step, mask, other=0
     ).to(tl.float32)
-    activated = round_bf16_to_fp32(conv * tl.sigmoid(conv))
+    if conv_ptr.dtype.element_ty == tl.float16:
+        activated = (
+            tl.div_rn(conv, 1.0 + libdevice.exp(-conv))
+            .to(tl.float16)
+            .to(tl.float32)
+        )
+    else:
+        activated = round_bf16_to_fp32(conv * tl.sigmoid(conv))
     residual = tl.load(residual_ptr + offsets, mask, other=0).to(tl.float32)
     valid = tl.load(valid_ptr + token, mask, other=0)
     tl.store(output_ptr + offsets, tl.where(valid, activated + residual, 0), mask)
@@ -227,7 +235,7 @@ def can_fuse_qwen4_verify_conv(
 ):
     return (
         x.is_cuda
-        and x.dtype == torch.bfloat16
+        and x.dtype in (torch.bfloat16, torch.float16)
         and x.ndim == 2
         and x.is_contiguous()
         and residual.shape == x.shape
@@ -246,7 +254,7 @@ def can_fuse_qwen4_verify_conv(
         and state.ndim == 3
         and state.shape[1] == x.shape[1]
         and state.device == x.device
-        and state.dtype in (torch.bfloat16, torch.float32)
+        and state.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and 0 <= state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
         and weight.ndim == 3
         and weight.shape[:2] == (x.shape[1], 1)
@@ -262,7 +270,11 @@ def can_fuse_qwen4_verify_conv(
                 and intermediate.shape[1] >= width
                 and intermediate.shape[2:] == state.shape[1:]
                 and intermediate.device == x.device
-                and intermediate.dtype in (torch.bfloat16, torch.float32)
+                and intermediate.dtype in (
+                    torch.bfloat16,
+                    torch.float16,
+                    torch.float32,
+                )
             )
         )
     )

@@ -123,13 +123,29 @@ def _qwen4_gate_reduce_kernel(
     query = tl.load(query_ptr + group * HIDDEN_SIZE + hidden, mask, other=0).to(
         tl.float32
     )
-    product = round_bf16_to_fp32(key * query)
-    gate = round_bf16_to_fp32(tl.sum(product, 0))
-    gate = round_bf16_to_fp32(gate * (HIDDEN_SIZE**-0.5))
-    magnitude = round_bf16_to_fp32(tl.maximum(tl.abs(gate), 1.0e-6))
-    root = round_bf16_to_fp32(tl.sqrt(magnitude))
-    sign = tl.where(gate > 0, 1.0, tl.where(gate < 0, -1.0, 0.0))
-    activated = round_bf16_to_fp32(tl.sigmoid(round_bf16_to_fp32(root * sign)))
+    if key_ptr.dtype.element_ty == tl.float16:
+        # FP16 (V100): match eager multiply/reduce/divide rounding boundaries,
+        # then the same FP16 gate activation rounding as gate_value.
+        product = (key * query).to(tl.float16).to(tl.float32)
+        gate = tl.sum(product, 0).to(tl.float16).to(tl.float32)
+        gate = tl.div_rn(gate, HIDDEN_SIZE**0.5).to(tl.float16).to(tl.float32)
+        magnitude = tl.maximum(tl.abs(gate), 1.0e-6).to(tl.float16).to(tl.float32)
+        root = tl.sqrt(magnitude).to(tl.float16).to(tl.float32)
+        sign = tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0))
+        transformed = (root * sign).to(tl.float16).to(tl.float32)
+        activated = (
+            tl.div_rn(1.0, 1.0 + libdevice.exp(-transformed))
+            .to(tl.float16)
+            .to(tl.float32)
+        )
+    else:
+        product = round_bf16_to_fp32(key * query)
+        gate = round_bf16_to_fp32(tl.sum(product, 0))
+        gate = round_bf16_to_fp32(gate * (HIDDEN_SIZE**-0.5))
+        magnitude = round_bf16_to_fp32(tl.maximum(tl.abs(gate), 1.0e-6))
+        root = round_bf16_to_fp32(tl.sqrt(magnitude))
+        sign = tl.where(gate > 0, 1.0, tl.where(gate < 0, -1.0, 0.0))
+        activated = round_bf16_to_fp32(tl.sigmoid(round_bf16_to_fp32(root * sign)))
     value = tl.load(
         value_ptr + (group // HC_COUNT) * HIDDEN_SIZE + hidden, mask, other=0
     ).to(tl.float32)
@@ -139,15 +155,19 @@ def _qwen4_gate_reduce_kernel(
 def can_fuse_qwen4_gate_reduce(key, query, value):
     return (
         key.is_cuda
-        and key.dtype == torch.bfloat16
+        and (
+            key.dtype == torch.bfloat16
+            or (key.dtype == torch.float16 and _sm70_fp16_gate_enabled(key))
+        )
         and key.ndim == 3
-        and key.shape[1:] == (_QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE)
+        and key.shape[1] == _QWEN4_HC_COUNT
+        and key.shape[2] in (2048, _QWEN4_HIDDEN_SIZE)
         and key.is_contiguous()
         and query.shape == key.shape
         and query.dtype == key.dtype
         and query.device == key.device
         and query.is_contiguous()
-        and value.shape == (key.shape[0], _QWEN4_HIDDEN_SIZE)
+        and value.shape == (key.shape[0], key.shape[2])
         and value.dtype == key.dtype
         and value.device == key.device
         and value.is_contiguous()
@@ -157,6 +177,7 @@ def can_fuse_qwen4_gate_reduce(key, query, value):
 def fused_qwen4_gate_reduce(key, query, value):
     if not can_fuse_qwen4_gate_reduce(key, query, value):
         raise ValueError("unsupported input for Qwen4 PLE gate reduction")
+    hidden_size = int(key.shape[2])
     output = torch.empty_like(key)
     if key.shape[0]:
         _qwen4_gate_reduce_kernel[(key.shape[0] * _QWEN4_HC_COUNT,)](
@@ -164,9 +185,9 @@ def fused_qwen4_gate_reduce(key, query, value):
             query,
             value,
             output,
-            HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
+            HIDDEN_SIZE=hidden_size,
             HC_COUNT=_QWEN4_HC_COUNT,
-            BLOCK_SIZE=triton.next_power_of_2(_QWEN4_HIDDEN_SIZE),
+            BLOCK_SIZE=triton.next_power_of_2(hidden_size),
             enable_fp_fusion=False,
         )
     return output

@@ -317,6 +317,7 @@ class TestPleFileTableGatherOnDevice(CustomTestCase):
                 table.data_ptr(),
                 ids,
                 out,
+                ids.numel(),
                 embedding_dim=dim,
                 tp_vocab_start=0,
                 tp_vocab_end=rows,

@@ -32,6 +32,7 @@ tests=(
     "test/registered/unit/spec/test_sm70_mtp_rank4_cpu.py"
     "test/registered/unit/layers/quantization/test_sm70_marlin_v100.py"
     "test/registered/unit/layers/test_sm70_w8a16_dense.py"
+    "test/registered/unit/layers/test_sm70_ple_fusions.py"
 )
 
 if ! "$python_bin" -c "import torch" >/dev/null 2>&1; then

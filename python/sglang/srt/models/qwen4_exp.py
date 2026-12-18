@@ -877,6 +877,7 @@ def _gather_ple_embedding_from_pinned_kernel(
     weight_ptr,
     ids_ptr,
     output_ptr,
+    num_rows,
     embedding_dim,
     tp_vocab_start,
     tp_vocab_end,
@@ -884,10 +885,10 @@ def _gather_ple_embedding_from_pinned_kernel(
     BLOCK_D: tl.constexpr,
     emit_fp16: tl.constexpr = False,
 ):
-    row_id = tl.program_id(0)
-    global_idx = tl.load(ids_ptr + row_id)
-    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
-    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+    # A persistent, capped grid avoids flooding all 80 SM70 SMs with
+    # PCIe-stalled CTAs; masking out-of-shard ids also skips host reads.
+    pid = tl.program_id(0)
+    grid_size = tl.num_programs(0)
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
     out_dtype = tl.float16 if emit_fp16 else tl.bfloat16
@@ -895,30 +896,42 @@ def _gather_ple_embedding_from_pinned_kernel(
         # SM70 has no E4M3 conversion. Read the bytes as fp8e4b15, which Triton
         # decodes in software: the same bits with an exponent bias of 15 instead
         # of 7, i.e. the E4M3FN value times 2^-8.
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4b15))
-        values = (
-            tl.load(
-                weight_ptr + local_idx * embedding_dim + offsets,
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
-            * 256.0
-        ).to(out_dtype)
+        w_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4b15))
+    elif is_fp8:
+        w_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
     else:
-        if is_fp8:
-            weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+        w_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+    for row_id in range(pid, num_rows, grid_size):
+        global_idx = tl.load(ids_ptr + row_id)
+        in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
+        local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+        load_mask = mask & in_range
+        if is_fp8 and emit_fp16:
+            values = (
+                tl.load(
+                    w_ptr + local_idx * embedding_dim + offsets,
+                    mask=load_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                * 256.0
+            ).to(out_dtype)
         else:
-            weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
-        values = tl.load(
-            weight_ptr + local_idx * embedding_dim + offsets,
+            values = tl.load(
+                w_ptr + local_idx * embedding_dim + offsets,
+                mask=load_mask,
+                other=0.0,
+            ).to(out_dtype)
+        tl.store(
+            output_ptr + row_id * embedding_dim + offsets,
+            tl.where(in_range, values, 0.0),
             mask=mask,
-            other=0.0,
-        ).to(out_dtype)
-    tl.store(
-        output_ptr + row_id * embedding_dim + offsets,
-        tl.where(in_range, values, 0.0),
-        mask=mask,
-    )
+        )
+
+
+def _ple_gather_grid(num_rows: int) -> int:
+    """Cap the SM70 PLE gather grid so host-memory CTAs do not flood the SMs."""
+    max_ctas = 8 if num_rows <= 512 else (32 if num_rows <= 4096 else 48)
+    return min(num_rows, max_ctas)
 
 
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
@@ -1035,23 +1048,26 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             output = out
 
         flat_ids = input_ids.reshape(-1).long()
-        if flat_ids.numel():
+        num_rows = flat_ids.numel()
+        if num_rows:
             if self._file_prefetcher is not None:
                 self._file_prefetcher.enqueue(
                     flat_ids,
                     vocab_start=self.shard_indices.org_vocab_start_index,
                     vocab_end=self.shard_indices.org_vocab_end_index,
                 )
-            _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
+            _gather_ple_embedding_from_pinned_kernel[(_ple_gather_grid(num_rows),)](
                 self.weight.data_ptr(),
                 flat_ids,
                 output,
+                num_rows,
                 embedding_dim=self.embedding_dim,
                 tp_vocab_start=self.shard_indices.org_vocab_start_index,
                 tp_vocab_end=self.shard_indices.org_vocab_end_index,
                 is_fp8=self.weight.dtype == torch.float8_e4m3fn,
                 emit_fp16=_COMPUTE_DTYPE == torch.float16,
                 BLOCK_D=self._block_d,
+                num_warps=4,
             )
         return output
 
@@ -1403,11 +1419,12 @@ class Qwen4ExpPLELayer(nn.Module):
 
         fused_gate_reduce = (
             self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
+            and token_count <= 16384
             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
         )
         if fused_gate_reduce:
             gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
+            del key_normed, query_normed, value
         else:
             gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
             gate = gate / math.sqrt(hidden_size)

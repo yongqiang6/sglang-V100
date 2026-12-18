@@ -394,7 +394,14 @@ upstream's QSA code; the routing lives in
 - PLE: the N-gram table is offloaded to host memory by default even at FP16
   (it does not fit a 32 GB V100 next to the weights), and the host gather
   decodes its FP8 bytes as Triton's software `fp8e4b15` times 256, which is
-  exact for every finite E4M3 code. HC and PLE tensors use FP16.
+  exact for every finite E4M3 code. HC and PLE tensors use FP16. The pinned
+  host gather runs a persistent CTA-capped grid (8 CTAs up to 512 rows, 32 up
+  to 4096, 48 above) and masks out-of-shard ids so small decode/verify gathers
+  do not flood the SMs or read other TP ranks' host rows. The FP16 PLE gate
+  reduction (`fused_qwen4_gate_reduce`, fusing the K*Q dot, ReLU gate and
+  value broadcast) runs for both decode and target verify, and the target
+  verify short convolution (`fused_qwen4_verify_conv`) accepts FP16 state and
+  intermediate caches; both mirror eager FP16 rounding.
 - Opt-in W8A16 dense (`SGLANG_SM70_W8A16_DENSE=1`, off by default): after
   loading, qualifying FP16 dense projections (`in_proj_qkvz`, `out_proj`,
   `qkv_proj`, `o_proj`, `shared_expert.gate_up_proj`,
@@ -688,6 +695,15 @@ Done without V100 hardware:
   hooks, loader post-load hook, and DFlash2 W8A16 draft head selection on CPU.
   Not run on a V100 in this tree, and accuracy/hash/accept-length gates with
   `SGLANG_SM70_W8A16_DENSE=1` are still open.
+- Rank 9/10 PLE bundle: on the local GPU the capped/masked PLE pinned gather
+  matches the torch gather (including exact FP8-to-FP16 decoding), the FP16
+  gate-reduce fusion matches eager FP16 output bit for bit across 7.1M elements
+  at hidden widths 2560 and 2048, and the FP16 verify short-conv fusion matches
+  the generic PLE path (output and intermediate cache) for conv kernel 2/4 and
+  dilations 1/3. `test_sm70_ple_fusions.py` covers the gather CTA cap, gate
+  and verify-conv gates, wrapper launch parameters and PLE forward routing on
+  CPU. Still to do on a V100: measure the PLE bundle on Flash-Next and verify
+  end-to-end hashes; remaining rank-9/10 items are tracked in the plan.
 - Step 6: in the Triton interpreter, FP16-state chain verify equals T
   sequential decodes bit for bit (23.6% of outputs differ without the reload),
   and the SM70 BV=8 verify launch equals BV=32

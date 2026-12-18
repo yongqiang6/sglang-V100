@@ -327,6 +327,7 @@ def test_qwen4_ple_gather_fp8_volta_decode_is_exact():
         table.data_ptr(),
         ids,
         out,
+        ids.numel(),
         embedding_dim=256,
         tp_vocab_start=0,
         tp_vocab_end=1,
