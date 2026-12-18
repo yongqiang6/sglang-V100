@@ -549,6 +549,17 @@ class TestSm70DecodeFusionGates(CustomTestCase):
             {_decode_cuda._NATIVE_COMBINE_MAX_BATCH},
         )
 
+    def test_qsa_combine_batch_switch_clamps_to_kernel_bound(self):
+        from sglang.kernels.ops.attention.tilelang_fa_v100 import _decode_cuda
+
+        self.assertEqual(_decode_cuda._native_combine_batch_limit(), 256)
+        with envs.SGLANG_SM70_QSA_COMBINE_MAX_BATCH.override(64):
+            self.assertEqual(_decode_cuda._native_combine_batch_limit(), 64)
+        with envs.SGLANG_SM70_QSA_COMBINE_MAX_BATCH.override(0):
+            self.assertEqual(_decode_cuda._native_combine_batch_limit(), 0)
+        with envs.SGLANG_SM70_QSA_COMBINE_MAX_BATCH.override(1000):
+            self.assertEqual(_decode_cuda._native_combine_batch_limit(), 256)
+
     def test_qsa_combine_dispatches_gated_and_checks_gate_layout(self):
         from sglang.kernels.ops.attention import sm70_qsa_combine
 
@@ -638,9 +649,21 @@ class TestSm70DecodeFusionGates(CustomTestCase):
             def fast_topk_f16(self, *args):
                 calls.append(("f16", args))
 
+        class LegacyModule:
+            def fast_topk(self, *args):
+                calls.append(("legacy", args))
+
         ws = (object(), object(), object(), object())
 
-        def run(batch, width, *, dtype=torch.float32, env_on=True, workspace=ws):
+        def run(
+            batch,
+            width,
+            *,
+            dtype=torch.float32,
+            env_on=True,
+            workspace=ws,
+            v2_on=True,
+        ):
             calls.clear()
             score = torch.empty(batch, width, dtype=dtype)
             lengths = torch.ones(batch, dtype=torch.int32)
@@ -648,6 +671,11 @@ class TestSm70DecodeFusionGates(CustomTestCase):
             with (
                 patch.object(
                     fast_topk_mod, "_jit_fast_topk_module", lambda topk: Module()
+                ),
+                patch.object(
+                    fast_topk_mod,
+                    "_jit_fast_topk_legacy_module",
+                    lambda topk: LegacyModule(),
                 ),
                 patch.object(
                     fast_topk_mod, "_get_splitk_workspace", lambda device: workspace
@@ -658,6 +686,7 @@ class TestSm70DecodeFusionGates(CustomTestCase):
                     lambda device: SimpleNamespace(multi_processor_count=80),
                 ),
                 envs.SGLANG_FAST_TOPK_SPLITK.override(env_on),
+                envs.SGLANG_FAST_TOPK_V2.override(v2_on),
             ):
                 out = fast_topk_mod.fast_topk(score, lengths, 512, row_starts=starts)
             return out, calls[-1]
@@ -692,6 +721,13 @@ class TestSm70DecodeFusionGates(CustomTestCase):
                     batch, width, dtype=dtype, env_on=env_on, workspace=example
                 )
                 self.assertEqual(kind, expected)
+
+        for dtype in (torch.float32, torch.float16):
+            with self.subTest(v2_on=False, dtype=dtype):
+                _, (kind, args) = run(4, 4096, dtype=dtype, v2_on=False)
+                self.assertEqual(kind, "legacy")
+                self.assertEqual(args[0].dtype, torch.float32)
+                self.assertEqual(tuple(args[2].shape), (4, 512))
 
     def test_gdn_verify_small_value_tile_covers_every_mtp_chain_length(self):
         """The 48-CTA default launch is the slow one on V100, so each supported

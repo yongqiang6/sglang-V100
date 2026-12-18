@@ -35,6 +35,13 @@ QSA_DECODE_TOKENS_PER_SPLIT = 32
 _NATIVE_COMBINE_MAX_BATCH = 256
 
 
+def _native_combine_batch_limit() -> int:
+    return min(
+        _NATIVE_COMBINE_MAX_BATCH,
+        envs.SGLANG_SM70_QSA_COMBINE_MAX_BATCH.get(),
+    )
+
+
 def sm70_cuda_decode_enabled() -> bool:
     """Whether the CUDA decode partial is requested.
 
@@ -217,7 +224,7 @@ def sm70_cuda_qsa_decode(
         partial_lse,
     )
     if (
-        1 <= batch <= _NATIVE_COMBINE_MAX_BATCH
+        1 <= batch <= _native_combine_batch_limit()
         and heads in (4, 6)
         and dim == 256
         and max_splits <= 160

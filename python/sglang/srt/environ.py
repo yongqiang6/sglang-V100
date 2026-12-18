@@ -1329,10 +1329,14 @@ class Envs:
     # vocabulary logits (eager steps only; see layers/greedy_tp_top1.py).
     SGLANG_V100_GREEDY_TP_TOP1 = EnvBool(False)
     SGLANG_SM70_QSA_COMBINE = EnvBool(True)
+    # Rows routed to the native QSA split combine; 64 restores the old bound.
+    SGLANG_SM70_QSA_COMBINE_MAX_BATCH = EnvInt(256)
     # Fall back from the grouped HMMA indexer verify kernel to row-wise scoring.
     SGLANG_SM70_IDX_WMMA_LEGACY = EnvBool(False)
     # Multi-CTA split-K fast_topk for small-batch long-context QSA decode.
     SGLANG_FAST_TOPK_SPLITK = EnvBool(True)
+    # Set 0 to restore the previous single-CTA fast_topk kernel (FP32 scores).
+    SGLANG_FAST_TOPK_V2 = EnvBool(True)
     # QSA (Qwen3.8 Flash Next): prefix-free prefills up to this many tokens, and
     # decode when the context limit fits it, run dense attention; 0 disables.
     SGLANG_SM70_QSA_DENSE_PREFILL_MAX_TOKENS = EnvInt(8192)

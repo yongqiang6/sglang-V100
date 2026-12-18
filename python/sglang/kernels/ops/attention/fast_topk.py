@@ -82,6 +82,22 @@ def _get_splitk_workspace(
 
 
 @cache_once
+def _jit_fast_topk_legacy_module(topk: int) -> Module:
+    """Compile and cache the previous single-CTA fast top-k module."""
+    if topk not in _FAST_TOPK_SUPPORTED_K:
+        raise RuntimeError(
+            f"Unsupported topk {topk}. Supported: {_FAST_TOPK_SUPPORTED_K}"
+        )
+    args = make_cpp_args(topk, is_arch_support_pdl())
+    return load_jit(
+        "fast_topk_legacy",
+        *args,
+        cuda_files=["elementwise/fast_topk_legacy.cuh"],
+        cuda_wrappers=[("fast_topk", f"sglang::FastTopKKernel<{args}>::run")],
+    )
+
+
+@cache_once
 def _jit_fast_topk_module(topk: int) -> Module:
     """Compile and cache the JIT fast top-k module for a given k."""
     if topk not in _FAST_TOPK_SUPPORTED_K:
@@ -132,6 +148,13 @@ def fast_topk(
             row_starts = torch.zeros(batch, dtype=torch.int32, device=score.device)
     indices = score.new_empty((batch, topk), dtype=torch.int32)
     if batch == 0:
+        return indices
+
+    if not envs.SGLANG_FAST_TOPK_V2.get():
+        if score.dtype == torch.float16:
+            score = score.to(torch.float32)
+        module = _jit_fast_topk_legacy_module(topk)
+        module.fast_topk(score, row_starts, indices, lengths)
         return indices
 
     module = _jit_fast_topk_module(topk)

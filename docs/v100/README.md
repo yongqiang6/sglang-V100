@@ -382,12 +382,15 @@ upstream's QSA code; the routing lives in
 - Long-context indexer and top-k decode: `fast_topk` uses the fork's V2
   8-way bank-replicated histograms, with an 80-SM multi-CTA split-K path for
   batches up to 32 and score widths of 4096 or more (`SGLANG_FAST_TOPK_SPLITK=0`
-  restores the single-CTA path) and an FP16 input path via `fast_topk_f16`.
-  The SM70 indexer scorer groups whole target-verify rows (`draft_token_num` 4
-  or 8) into the native `hmma.884` four-warp kernel
-  (`SGLANG_SM70_IDX_WMMA_LEGACY=1` restores row-wise scoring). The native QSA
-  split combine accepts up to 256 rows for 4 or 6 heads, with an optional fused
-  sigmoid gate variant.
+  restores the single-CTA path), an FP16 input path via `fast_topk_f16`, and
+  `SGLANG_FAST_TOPK_V2=0` to restore the previous 1024-thread single-CTA
+  kernel (FP16 scores are cast to FP32 for that fallback). The SM70 indexer
+  scorer groups whole target-verify rows (`draft_token_num` 4 or 8) into the
+  native `hmma.884` four-warp kernel (`SGLANG_SM70_IDX_WMMA_LEGACY=1` restores
+  row-wise scoring). The native QSA split combine accepts up to 256 rows for 4
+  or 6 heads, with an optional fused sigmoid gate variant;
+  `SGLANG_SM70_QSA_COMBINE_MAX_BATCH=64` restores the previous 64-row bound
+  and `SGLANG_SM70_QSA_COMBINE=0` falls back to the TileLang combine.
 - PLE: the N-gram table is offloaded to host memory by default even at FP16
   (it does not fit a 32 GB V100 next to the weights), and the host gather
   decodes its FP8 bytes as Triton's software `fp8e4b15` times 256, which is
@@ -639,15 +642,17 @@ Done without V100 hardware:
 - Rank 7 QSA long-context decode: the fast_topk V2 module builds through the
   local GPU loader and matches `torch.topk` values and indices for 512 and
   2048, FP32/FP16 inputs, non-zero row starts, single-CTA and split-K paths,
-  and CUDA graph replay. The QSA combine kernel matches a PyTorch reference for
-  4 and 6 heads, batches 1 to 256, clamped lengths, and contiguous or strided
-  gates (gated and ungated). The grouped HMMA indexer verify kernel builds
-  through torch's extension loader and matches the row-wise kernel and a
-  PyTorch reference for group sizes 4 and 8, varying per-row context lengths,
-  odd widths and multi-tile grid-stride loops. `test_qsa_sm70_routing.py` and
-  `test_sm70_decode_fusions.py` cover grouped verify dispatch and whole-row
-  grouping, fast_topk split-K boundaries, and combine gate validation on CPU.
-  Not run on a V100 in this tree.
+  and CUDA graph replay. The `SGLANG_FAST_TOPK_V2=0` legacy module also builds
+  and matches `torch.topk` for FP32 and FP16 scores. The QSA combine kernel
+  matches a PyTorch reference for 4 and 6 heads, batches 1 to 256, clamped
+  lengths, and contiguous or strided gates (gated and ungated). The grouped
+  HMMA indexer verify kernel builds through torch's extension loader and
+  matches the row-wise kernel and a PyTorch reference for group sizes 4 and 8,
+  varying per-row context lengths, odd widths and multi-tile grid-stride loops.
+  `test_qsa_sm70_routing.py` and `test_sm70_decode_fusions.py` cover grouped
+  verify dispatch and whole-row grouping, fast_topk V2/legacy and split-K
+  boundaries, the combine batch switch and gate validation on CPU. Not run on
+  a V100 in this tree.
 - Rank 7 pieces left out: direct compressed-512 decode (fork's compressed-g4
   decode kernel, direct block indices/`return_block_indices`, `eff_sel=2051`
   and graph fixes, plus the pending QSA output-gate hook that would call the
