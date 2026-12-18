@@ -17,6 +17,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -126,6 +127,7 @@ def candidate_topk(
     k: int,
     *,
     with_partition: bool = False,
+    dense_logits: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
 
@@ -149,9 +151,12 @@ def candidate_topk(
         if tp
         else int(lm_head.shard_indices.num_org_elements)
     )
-    logits = _project_candidate_logits(
-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
-    )
+    if dense_logits is None:
+        logits = _project_candidate_logits(
+            hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
+        )
+    else:
+        logits = dense_logits
     lse = None
     if with_partition:
         vals, ids, lse = lilicorr_topk_lse(logits, k)
@@ -1450,6 +1455,39 @@ class CandidateSelector(nn.Module):
         return tokens, q_rows
 
 
+def _sm70_w8_draft_logits(
+    draft_model, hidden: torch.Tensor
+) -> Optional[torch.Tensor]:
+    if not getattr(draft_model, "_sm70_w8_lm_head_checked", False):
+        init = getattr(draft_model, "maybe_init_sm70_w8_lm_head", None)
+        if init is not None:
+            init()
+    u8 = getattr(draft_model, "_sm70_w8_lm_head_u8", None)
+    if (
+        u8 is None
+        or hidden.ndim != 2
+        or not (1 <= hidden.shape[0] <= 64)
+        or not hidden.is_cuda
+        or hidden.dtype != torch.float16
+    ):
+        return None
+    lm_head = draft_model.lm_head
+    if get_parallel().tp_size == 1:
+        num_org = int(getattr(lm_head, "org_vocab_size", lm_head.weight.shape[0]))
+    else:
+        shard = getattr(lm_head, "shard_indices", None)
+        if shard is None:
+            return None
+        num_org = int(shard.num_org_elements)
+    if u8.shape[0] != num_org or u8.device != hidden.device:
+        return None
+    from sglang.kernels.ops.gemm.sm70_w8a16_dense import w8a16_linear
+
+    return w8a16_linear(
+        hidden, u8, draft_model._sm70_w8_lm_head_scale
+    )
+
+
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
 
@@ -1469,6 +1507,65 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        self._sm70_w8_lm_head_checked: bool = False
+        self._sm70_w8_lm_head_u8: Optional[torch.Tensor] = None
+        self._sm70_w8_lm_head_scale: Optional[torch.Tensor] = None
+        self._sm70_w8_lm_head_src_ptr: int = 0
+
+    def maybe_init_sm70_w8_lm_head(self) -> bool:
+        """Build a W8A16 copy of the local target lm_head shard for draft
+        candidate proposal on >=24 GB SM70 GPUs; target verification stays FP16."""
+        if not envs.SGLANG_SM70_W8A16_DENSE.get():
+            self._sm70_w8_lm_head_checked = True
+            return False
+        if self.lm_head is None or torch.cuda.is_current_stream_capturing():
+            return False
+        weight = getattr(self.lm_head, "weight", None)
+        if (
+            weight is None
+            or not isinstance(weight, torch.Tensor)
+            or not weight.is_cuda
+            or weight.dtype != torch.float16
+            or weight.ndim != 2
+            or torch.cuda.get_device_capability(weight.device) != (7, 0)
+        ):
+            self._sm70_w8_lm_head_checked = True
+            return False
+        total_mem = torch.cuda.get_device_properties(weight.device).total_memory
+        if total_mem < 24 * 1024 * 1024 * 1024:
+            self._sm70_w8_lm_head_checked = True
+            return False
+        src_ptr = weight.data_ptr()
+        if self._sm70_w8_lm_head_checked and self._sm70_w8_lm_head_src_ptr == src_ptr:
+            return self._sm70_w8_lm_head_u8 is not None
+        self._sm70_w8_lm_head_checked = True
+        self._sm70_w8_lm_head_src_ptr = src_ptr
+        try:
+            from sglang.kernels.ops.gemm import sm70_w8a16_dense
+
+            tp_size = int(get_parallel().tp_size)
+            if tp_size == 1:
+                nrows = int(getattr(self.lm_head, "org_vocab_size", weight.shape[0]))
+            else:
+                shard = getattr(self.lm_head, "shard_indices", None)
+                if shard is None:
+                    return False
+                nrows = int(shard.num_org_elements)
+            if nrows <= 0 or (weight.shape[1] % 32 != 0):
+                return False
+            if not sm70_w8a16_dense.preinit_w8a16_runtime(weight.device):
+                return False
+            w_u8, scales = sm70_w8a16_dense.quantize_w8a16_weight(
+                weight[:nrows].contiguous()
+            )
+            self._sm70_w8_lm_head_u8 = w_u8
+            self._sm70_w8_lm_head_scale = scales
+            return True
+        except Exception as exc:
+            logger.warning("SM70 DFlash2 W8A16 draft lm_head init skipped: %s", exc)
+            self._sm70_w8_lm_head_u8 = None
+            self._sm70_w8_lm_head_scale = None
+            return False
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
@@ -1485,8 +1582,12 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        dense_logits = _sm70_w8_draft_logits(self, hidden)
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden,
+            self.lm_head,
+            self.candidate_selector.top_k,
+            dense_logits=dense_logits,
         )
         return ids, self._transform_unary_logits(vals)
 

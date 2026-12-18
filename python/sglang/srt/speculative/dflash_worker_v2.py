@@ -917,6 +917,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
             self.draft_model.lm_head = lm_head
+            maybe_init_w8 = getattr(
+                self.draft_model, "maybe_init_sm70_w8_lm_head", None
+            )
+            if maybe_init_w8 is not None:
+                maybe_init_w8()
             if self._target_tp_rank == 0:
                 logger.info(
                     "DFLASH selector decode folded into the draft cuda graph "
@@ -1491,6 +1496,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_model = self.draft_model
         if draft_model.lm_head is None:
             draft_model.lm_head = lm_head
+            maybe_init_w8 = getattr(draft_model, "maybe_init_sm70_w8_lm_head", None)
+            if maybe_init_w8 is not None:
+                maybe_init_w8()
 
         draft_hidden = draft_logits_output.hidden_states
         if draft_hidden is None:

@@ -1128,7 +1128,17 @@ class DefaultModelLoader(BaseModelLoader):
             # parameters onto device for processing and back off after.
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
+        for _, module in model.named_modules():
+            post_load = getattr(module, "_sm70_w8a16_post_load", None)
+            if post_load is not None:
+                with device_loading_context(module, target_device):
+                    post_load()
         finalize_gfx115_weight_padding(model)
+        if envs.SGLANG_SM70_W8A16_DENSE.get() and torch.cuda.is_available():
+            import gc
+
+            gc.collect()
+            torch.cuda.empty_cache()
 
     @staticmethod
     def restore_weights_before_loading(model, target_device):

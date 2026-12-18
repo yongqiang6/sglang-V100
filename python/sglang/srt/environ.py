@@ -1288,6 +1288,11 @@ class Envs:
     SGLANG_SM70_NVFP4_PREFILL_ATOMIC = EnvBool(False)
     # SM70 FP16 GEMV / two-four-row GEMM for decode and MTP verify projections.
     SGLANG_SM70_DENSE_GEMV = EnvBool(True)
+    # Online symmetric per-row INT8 (uint8) quantization of qualifying FP16
+    # dense and hyper-connection weights on V100, run by native W8A16 kernels.
+    SGLANG_SM70_W8A16_DENSE = EnvBool(False)
+    # Build directory for the SM70 W8A16 dense extension.
+    SGLANG_SM70_W8A16_BUILD_DIR = EnvStr("/tmp/sglang_sm70_w8a16_dense")
     # SM70 Qwen3.8 decode fusions: HC mix and inject gates, GDN and shared-expert
     # projections, FP16 PLE gate/value.
     SGLANG_SM70_QWEN_FUSIONS = EnvBool(True)

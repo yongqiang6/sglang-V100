@@ -13,7 +13,7 @@ what still needs a V100 to validate.
 | 4 | GDN: TileLang linear-attention backend, Triton chunk retune, FP16 Mamba state on SM70 | Done |
 | 5 | Quantization: Marlin-V100 GPTQ/AWQ/FP8; TurboMind FP16 MoE, block-FP8 W8A16 and AWQ W4A16; QPN8 FP8 decode | Done |
 | 6 | Speculative decoding on upstream DFlash v2 / DSpark | Done (TileLang native verify not ported) |
-| 7 | Qwen3.8 Flash Next (QSA, PLE, NVFP4), PCIe custom all-reduce, MiniMax-H3 on V100 | Done (fork decode kernels, QSA long-context decode pieces, prefill Marlin geometry and greedy TP top-1 ported) |
+| 7 | Qwen3.8 Flash Next (QSA, PLE, NVFP4), PCIe custom all-reduce, MiniMax-H3 on V100 | Done (fork decode kernels, QSA long-context decode pieces, W8A16 dense, prefill Marlin geometry and greedy TP top-1 ported) |
 
 ## Why CUDA 12.8 with torch cu126
 
@@ -395,6 +395,20 @@ upstream's QSA code; the routing lives in
   (it does not fit a 32 GB V100 next to the weights), and the host gather
   decodes its FP8 bytes as Triton's software `fp8e4b15` times 256, which is
   exact for every finite E4M3 code. HC and PLE tensors use FP16.
+- Opt-in W8A16 dense (`SGLANG_SM70_W8A16_DENSE=1`, off by default): after
+  loading, qualifying FP16 dense projections (`in_proj_qkvz`, `out_proj`,
+  `qkv_proj`, `o_proj`, `shared_expert.gate_up_proj`,
+  `shared_expert.down_proj`) and the hyper-connection mix down/up weights are
+  quantized in place on GPU to symmetric per-row INT8 stored as uint8 with
+  FP16 row scales, halving their HBM traffic and VRAM. The
+  `sm70_w8a16_dense` extension provides GEMV, small-N split-K, small-K, wide-K
+  HMMA (N>=16384, K%128==0), software-pipelined HMMA for 5..64 rows, fused HC
+  down/up and a dequantize-plus-cuBLAS fallback above 64 rows; the DFlash2
+  draft candidate selector can build a quantized copy of the local target
+  `lm_head` shard for rows up to 64 (target verification stays FP16). The
+  extension builds under `SGLANG_SM70_W8A16_BUILD_DIR`. Fork measurements on
+  4x V100 32 GB at TP4: ~1.22 GB/GPU freed, C16 +8%, Code-Edit C4 +12.3%;
+  V100 accuracy, acceptance and speed still need an A/B here.
 
 The deployment command is in the Qwen3.8 Flash Next cookbook page. Upstream
 already initializes the offloaded table on the meta device, so the fork's
@@ -662,6 +676,18 @@ Done without V100 hardware:
   `qsa_mqa_prefill` hook). These mainly affect prefill/TTFT; the grouped
   combine's gated entry point is ported and tested but not yet wired into the
   attention output gate.
+- Rank 8 W8A16 dense: the `sm70_w8a16_dense` extension builds through torch's
+  extension loader on the local GPU and matches dequantized-weight references
+  for every kernel band (GEMV M=1..4 and M=5 large-N, small-K, split-K,
+  HMMA M=5..64 with bias and short K, the wide-K K128 HMMA at M=8..48 and
+  64-row fallback, the M>64 dequantize fallback, fused HC mix M=1..70, 20
+  repeated calls keeping split-K counters reset, and CUDA graph capture and
+  replay). At Qwen3.8 TP4 shapes the quantized output is within ~0.8-0.9% RMS
+  of the FP16 matmul. `test_sm70_w8a16_dense.py` covers the allowlist/deny
+  gates, quantization math, wrapper/kernel dispatch, HC and UnquantizedLinear
+  hooks, loader post-load hook, and DFlash2 W8A16 draft head selection on CPU.
+  Not run on a V100 in this tree, and accuracy/hash/accept-length gates with
+  `SGLANG_SM70_W8A16_DENSE=1` are still open.
 - Step 6: in the Triton interpreter, FP16-state chain verify equals T
   sequential decodes bit for bit (23.6% of outputs differ without the reload),
   and the SM70 BV=8 verify launch equals BV=32

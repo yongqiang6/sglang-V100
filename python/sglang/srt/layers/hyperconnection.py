@@ -257,6 +257,39 @@ class GatedResidual(HyperConnectionBase):
         self._mix_compute = torch.compile(_mix_compute)
         self._combine_compute = torch.compile(_combine_compute)
 
+    def _sm70_w8a16_post_load(self) -> None:
+        from sglang.kernels.ops.gemm import sm70_w8a16_dense
+
+        if not sm70_w8a16_dense.w8a16_dense_enabled():
+            return
+        w_down = getattr(self, "input_mix_weight_down", None)
+        w_up = getattr(self, "input_mix_weight_up", None)
+        if w_down is None or w_up is None:
+            return
+        old_wd, old_wu = w_down.weight, w_up.weight
+        if (
+            old_wd.dtype != torch.float16
+            or old_wu.dtype != torch.float16
+            or not old_wd.is_cuda
+            or not old_wu.is_cuda
+            or old_wd.device != old_wu.device
+            or old_wd.shape[1] % 64 != 0
+            or old_wu.shape[1] % 64 != 0
+            or old_wd.shape[1] != old_wu.shape[0]
+            or old_wu.shape[0] != self.hc_count * self.hidden_size
+        ):
+            return
+        if not sm70_w8a16_dense.preinit_w8a16_runtime(old_wd.device):
+            return
+        wd_u8, sd = sm70_w8a16_dense.quantize_w8a16_weight(old_wd.data)
+        wu_u8, su = sm70_w8a16_dense.quantize_w8a16_weight(old_wu.data)
+        w_down.weight = nn.Parameter(wd_u8, requires_grad=False)
+        w_up.weight = nn.Parameter(wu_u8, requires_grad=False)
+        self.register_buffer("input_mix_weight_down_scale", sd)
+        self.register_buffer("input_mix_weight_up_scale", su)
+        old_wd.data = torch.empty(0, device="cpu")
+        old_wu.data = torch.empty(0, device="cpu")
+
     def _sm70_mix_supported(self, hyper_input_normed: torch.Tensor) -> bool:
         if torch.compiler.is_compiling():
             return False
@@ -363,15 +396,30 @@ class GatedResidual(HyperConnectionBase):
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
         partials = None
-        sm70_mix_ok = self._sm70_mix and self._sm70_mix_supported(
-            hyper_input_normed
+        w8a16_mix = self.input_mix_weight_down.weight.dtype == torch.uint8
+        sm70_mix_ok = (
+            not w8a16_mix
+            and self._sm70_mix
+            and self._sm70_mix_supported(hyper_input_normed)
         )
         sharded_group = (
             self._sm70_sharded_hc_runtime(hyper_input_normed)
             if sm70_mix_ok
             else None
         )
-        if sharded_group is not None:
+        if w8a16_mix:
+            from sglang.kernels.ops.gemm.sm70_w8a16_dense import w8a16_hc_mix
+
+            mixed_input = w8a16_hc_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_down_scale,
+                self.input_mix_weight_up.weight,
+                self.input_mix_weight_up_scale,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
+        elif sharded_group is not None:
             from sglang.kernels.ops.gemm import sm70_hc_sharded
 
             mixed_input, partials = sm70_hc_sharded.sharded_mix(
