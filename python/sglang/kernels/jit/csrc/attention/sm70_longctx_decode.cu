@@ -577,6 +577,216 @@ __global__ void __launch_bounds__(kIndexerThreads, 2) qsa_indexer_decode_kernel(
   }
 }
 
+// Native Volta SM70 PTX hmma.884 4-warp 128-key double-buffered grouped verify
+// indexer kernel (D=128, H=4, kG in {4, 8}).
+// Uses all 4 warps on 128 keys/tile (4x wider than 32-key WMMA), 2-stage K=64
+// double-buffered SMEM, zero scores_sm (in-register 1-shuffle 4-head ReLU sum),
+// and coalesced float2 stores.
+constexpr int kIdxHmmaKeysPerTile = 128;
+constexpr int kIdxHmmaKHalf = 64;
+constexpr int kIdxHmmaKPad = 72;   // 64 + 8 (16B aligned, bank-conflict free)
+constexpr int kIdxHmmaQPad = 136;  // 128 + 8
+
+#define SM70_IDX_HMMA_RC(d, a0, a1, b0, b1)                                    \
+  asm volatile(                                                                \
+      "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "                       \
+      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "                        \
+      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"                                           \
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),                        \
+        "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])                         \
+      : "r"(a0), "r"(a1), "r"(b0), "r"(b1))
+
+template <int kG>
+__global__ void __launch_bounds__(128, 2)
+qsa_indexer_verify_hmma_kernel(
+    const __half* __restrict__ q, const __half* __restrict__ k_cache,
+    const int* __restrict__ page_table,
+    const int* __restrict__ context_lens, const int max_pages,
+    const int max_model_len, const float score_scale,
+    float* __restrict__ logits) {
+  constexpr int kM = kG * kIndexerHeads;  // 16 for G=4, 32 for G=8
+  constexpr int kMB = kM / 8;             // 2 for G=4, 4 for G=8
+
+  const int req_id = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int qp = (lane >> 2) & 3;
+  const int hi16 = (lane >> 4) & 1;
+  const int rA = (lane & 3) + (hi16 ? 4 : 0);
+
+  int ctx_g[kG];
+  int max_ctx = 0;
+  int pt_row = req_id * kG;
+#pragma unroll
+  for (int g = 0; g < kG; ++g) {
+    int c = context_lens[req_id * kG + g];
+    ctx_g[g] = c;
+    if (c >= max_ctx) {
+      max_ctx = c;
+      pt_row = req_id * kG + g;
+    }
+  }
+  const int eff_max = min(max_ctx, max_model_len);
+  const int first_begin = blockIdx.x * kIdxHmmaKeysPerTile;
+  if (first_begin >= eff_max) return;
+
+  __shared__ __half qs[kM * kIdxHmmaQPad];
+  __shared__ __half ks[2][kIdxHmmaKeysPerTile * kIdxHmmaKPad];
+
+  // Cooperative 16B load of Q[kM, 128]
+  const __half* q_req = q + static_cast<int64_t>(req_id) * kM * kIndexerDim;
+  for (int idx = tid; idx < kM * (kIndexerDim / 8); idx += 128) {
+    const int r = idx >> 4;
+    const int c8 = idx & 15;
+    *reinterpret_cast<uint4*>(qs + r * kIdxHmmaQPad + c8 * 8) =
+        __ldg(reinterpret_cast<const uint4*>(q_req + r * kIndexerDim + c8 * 8));
+  }
+
+  const float inv_scale = 1.0f / score_scale;
+  const int grid_stride = gridDim.x * kIdxHmmaKeysPerTile;
+  const int* pt_ptr = page_table + static_cast<int64_t>(pt_row) * max_pages;
+
+  // Thread mapping for loading [128 keys, 64 halfs] = 1024 uint4s across 128 threads:
+  // 8 threads per key (c8_half = tid & 7 -> 64 halfs = 128B full cache line),
+  // 16 keys per iteration (8 iterations -> 128 keys).
+  const int ld_k0 = tid >> 3;     // 0..15
+  const int ld_c8 = tid & 7;      // 0..7
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  const __half* k_ptrs[8];
+  auto resolve_ptrs = [&](int tb) __attribute__((always_inline)) {
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      const int pos = tb + ld_k0 + it * 16;
+      if (pos < eff_max) {
+        const int pp = __ldg(pt_ptr + (pos >> 2));
+        k_ptrs[it] = k_cache + (static_cast<int64_t>(pp) * kIndexerPageSize + (pos & 3)) * kIndexerDim + ld_c8 * 8;
+      } else {
+        k_ptrs[it] = nullptr;
+      }
+    }
+  };
+  auto load_khalf_to_smem = [&](int stage, int k_off) __attribute__((always_inline)) {
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      const int kr = ld_k0 + it * 16;
+      *reinterpret_cast<uint4*>(ks[stage] + kr * kIdxHmmaKPad + ld_c8 * 8) =
+          k_ptrs[it] ? __ldcs(reinterpret_cast<const uint4*>(k_ptrs[it] + k_off)) : z4;
+    }
+  };
+
+  // Prologue: load tile 0, K-half 0 into stage 0
+  resolve_ptrs(first_begin);
+  load_khalf_to_smem(0, 0);
+  __syncthreads();
+
+  const int b_row = warp * 32 + qp * 8 + rA;
+  const int base_col = warp * 32 + qp * 8 + (((lane >> 1) & 1) << 1);
+  const int my_col = base_col + ((lane & 1) ? 4 : 0);  // even writes c0..c1, odd writes c4..c5
+  const bool aligned_f2 = ((max_model_len & 1) == 0);
+
+  for (int tile_begin = first_begin; tile_begin < eff_max; tile_begin += grid_stride) {
+    // Prefetch K-half 1 of current tile into registers while computing K-half 0!
+    uint4 reg_k1[8];
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      reg_k1[it] = k_ptrs[it] ? __ldcs(reinterpret_cast<const uint4*>(k_ptrs[it] + 64)) : z4;
+    }
+
+    float sc[kMB][8];
+#pragma unroll
+    for (int mb = 0; mb < kMB; ++mb)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) sc[mb][i] = 0.f;
+
+    // Compute K-half 0 (k = 0..63) from stage 0
+    const __half* b_ptr0 = ks[0] + b_row * kIdxHmmaKPad;
+#pragma unroll
+    for (int kk = 0; kk < 64; kk += 8) {
+      const uint4 kb = *reinterpret_cast<const uint4*>(b_ptr0 + kk);
+      const unsigned* B = reinterpret_cast<const unsigned*>(&kb);
+#pragma unroll
+      for (int mb = 0; mb < kMB; ++mb) {
+        const uint4 qa = *reinterpret_cast<const uint4*>(qs + (mb * 8 + rA) * kIdxHmmaQPad + kk);
+        const unsigned* A = reinterpret_cast<const unsigned*>(&qa);
+        SM70_IDX_HMMA_RC(sc[mb], A[0], A[1], B[0], B[1]);
+        SM70_IDX_HMMA_RC(sc[mb], A[2], A[3], B[2], B[3]);
+      }
+    }
+
+    // Store K-half 1 into stage 1 & sync
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      const int kr = ld_k0 + it * 16;
+      *reinterpret_cast<uint4*>(ks[1] + kr * kIdxHmmaKPad + ld_c8 * 8) = reg_k1[it];
+    }
+    __syncthreads();
+
+    // Prefetch K-half 0 of NEXT tile into registers while computing K-half 1!
+    const int nxt_begin = tile_begin + grid_stride;
+    uint4 reg_k0_nxt[8];
+    if (nxt_begin < eff_max) {
+      resolve_ptrs(nxt_begin);
+#pragma unroll
+      for (int it = 0; it < 8; ++it) {
+        reg_k0_nxt[it] = k_ptrs[it] ? __ldcs(reinterpret_cast<const uint4*>(k_ptrs[it])) : z4;
+      }
+    }
+
+    // Compute K-half 1 (k = 64..127) from stage 1
+    const __half* b_ptr1 = ks[1] + b_row * kIdxHmmaKPad;
+#pragma unroll
+    for (int kk = 0; kk < 64; kk += 8) {
+      const uint4 kb = *reinterpret_cast<const uint4*>(b_ptr1 + kk);
+      const unsigned* B = reinterpret_cast<const unsigned*>(&kb);
+#pragma unroll
+      for (int mb = 0; mb < kMB; ++mb) {
+        const uint4 qa = *reinterpret_cast<const uint4*>(qs + (mb * 8 + rA) * kIdxHmmaQPad + 64 + kk);
+        const unsigned* A = reinterpret_cast<const unsigned*>(&qa);
+        SM70_IDX_HMMA_RC(sc[mb], A[0], A[1], B[0], B[1]);
+        SM70_IDX_HMMA_RC(sc[mb], A[2], A[3], B[2], B[3]);
+      }
+    }
+
+    // In-register 4-head ReLU reduction (1 XOR shuffle!) + coalesced float2 store!
+    const int pos = tile_begin + my_col;
+#pragma unroll
+    for (int mb = 0; mb < kMB; ++mb) {
+      const int g = mb * 2 + hi16;
+      const int lim = min(ctx_g[g], max_model_len);
+      float s0 = fmaxf(sc[mb][0], 0.f) + fmaxf(sc[mb][2], 0.f);
+      float s1 = fmaxf(sc[mb][1], 0.f) + fmaxf(sc[mb][3], 0.f);
+      float s4 = fmaxf(sc[mb][4], 0.f) + fmaxf(sc[mb][6], 0.f);
+      float s5 = fmaxf(sc[mb][5], 0.f) + fmaxf(sc[mb][7], 0.f);
+      s0 = (s0 + __shfl_xor_sync(0xffffffffu, s0, 1)) * inv_scale;
+      s1 = (s1 + __shfl_xor_sync(0xffffffffu, s1, 1)) * inv_scale;
+      s4 = (s4 + __shfl_xor_sync(0xffffffffu, s4, 1)) * inv_scale;
+      s5 = (s5 + __shfl_xor_sync(0xffffffffu, s5, 1)) * inv_scale;
+      const float out0 = (lane & 1) ? s4 : s0;
+      const float out1 = (lane & 1) ? s5 : s1;
+      float* dst = logits + static_cast<int64_t>(req_id * kG + g) * max_model_len + pos;
+      if (aligned_f2 && pos + 1 < lim) {
+        *reinterpret_cast<float2*>(dst) = make_float2(out0, out1);
+      } else {
+        if (pos < lim) dst[0] = out0;
+        if (pos + 1 < lim) dst[1] = out1;
+      }
+    }
+
+    if (nxt_begin < eff_max) {
+#pragma unroll
+      for (int it = 0; it < 8; ++it) {
+        const int kr = ld_k0 + it * 16;
+        *reinterpret_cast<uint4*>(ks[0] + kr * kIdxHmmaKPad + ld_c8 * 8) = reg_k0_nxt[it];
+      }
+      __syncthreads();
+    }
+  }
+}
+
+#undef SM70_IDX_HMMA_RC
+
 // QSA chunk-prefill for the exact TP4 full-attention shape.  One CTA owns one
 // query token and evaluates all six GQA heads together, so every selected FP8
 // K/V row is fetched and decoded once instead of once per query head.  The
@@ -917,6 +1127,71 @@ void sm70_qsa_indexer_decode(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void sm70_qsa_indexer_decode_grouped(
+    torch::Tensor q,
+    torch::Tensor k_cache,
+    torch::Tensor page_table,
+    torch::Tensor context_lens,
+    int64_t max_model_len,
+    double score_scale,
+    int64_t group_size,
+    torch::Tensor logits) {
+  using namespace sm70_longctx;
+  c10::cuda::CUDAGuard guard(q.device());
+  TORCH_CHECK(
+      group_size == 4 || group_size == 8,
+      "sm70_qsa_indexer_decode_grouped expects group_size 4 or 8");
+  TORCH_CHECK(
+      q.scalar_type() == torch::kHalf && q.dim() == 3 && q.size(0) > 0 &&
+          q.size(0) % group_size == 0 && q.size(1) == kIndexerHeads &&
+          q.size(2) == kIndexerDim,
+      "sm70_qsa_indexer_decode_grouped expects FP16 Q [rows*group,4,128]");
+  TORCH_CHECK(
+      k_cache.scalar_type() == torch::kHalf && k_cache.dim() == 4 &&
+          k_cache.size(1) == kIndexerPageSize && k_cache.size(2) == 1 &&
+          k_cache.size(3) == kIndexerDim,
+      "sm70_qsa_indexer_decode_grouped expects FP16 K [pages,4,1,128]");
+  TORCH_CHECK(
+      page_table.scalar_type() == torch::kInt && page_table.dim() == 2 &&
+          page_table.size(0) == q.size(0) && page_table.size(1) > 0 &&
+          context_lens.scalar_type() == torch::kInt &&
+          context_lens.numel() == q.size(0),
+      "sm70_qsa_indexer_decode_grouped expects int32 page metadata");
+  TORCH_CHECK(
+      max_model_len > 0 && score_scale > 0,
+      "sm70_qsa_indexer_decode_grouped dimensions and scale must be positive");
+  TORCH_CHECK(
+      logits.scalar_type() == torch::kFloat && logits.dim() == 2 &&
+          logits.size(0) == q.size(0) && logits.size(1) == max_model_len,
+      "sm70_qsa_indexer_decode_grouped logits have the wrong shape");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int num_reqs = static_cast<int>(q.size(0) / group_size);
+  const int total_key_blocks = static_cast<int>(
+      (max_model_len + kIdxHmmaKeysPerTile - 1) / kIdxHmmaKeysPerTile);
+  const int target_per_req =
+      num_reqs == 1 ? 160 : (num_reqs == 2 ? 80 : (num_reqs <= 4 ? 40 : 20));
+  const int launch_x =
+      total_key_blocks < target_per_req ? total_key_blocks : target_per_req;
+  const dim3 grid(static_cast<unsigned int>(launch_x),
+                  static_cast<unsigned int>(num_reqs));
+  if (group_size == 8) {
+    qsa_indexer_verify_hmma_kernel<8><<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr()),
+        reinterpret_cast<const __half*>(k_cache.data_ptr()),
+        page_table.data_ptr<int>(), context_lens.data_ptr<int>(),
+        static_cast<int>(page_table.size(1)), static_cast<int>(max_model_len),
+        static_cast<float>(score_scale), logits.data_ptr<float>());
+  } else {
+    qsa_indexer_verify_hmma_kernel<4><<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr()),
+        reinterpret_cast<const __half*>(k_cache.data_ptr()),
+        page_table.data_ptr<int>(), context_lens.data_ptr<int>(),
+        static_cast<int>(page_table.size(1)), static_cast<int>(max_model_len),
+        static_cast<float>(score_scale), logits.data_ptr<float>());
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void sm70_qsa_prefill(
     torch::Tensor q,
     torch::Tensor k_cache,
@@ -984,5 +1259,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sm70_longctx_decode", &sm70_longctx_decode, "Long-context grouped decode partial (D256 G6 E5M2)");
   m.def("sm70_qsa_decode", &sm70_qsa_decode, "QSA grouped split-KV decode (D256 G6 E5M2/FP16)");
   m.def("sm70_qsa_indexer_decode", &sm70_qsa_indexer_decode, "QSA indexer decode scoring (H4 D128 FP16)");
+  m.def("sm70_qsa_indexer_decode_grouped", &sm70_qsa_indexer_decode_grouped, "QSA grouped verify indexer decode scoring (H4 D128 FP16, G=4/8)");
   m.def("sm70_qsa_prefill", &sm70_qsa_prefill, "QSA chunk-prefill (D256 G6 E5M2/FP16)");
 }

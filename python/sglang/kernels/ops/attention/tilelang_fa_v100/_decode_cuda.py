@@ -32,7 +32,7 @@ PAGE_SIZE = 16  # fixed page granularity supported by the CUDA kernel
 QSA_DECODE_TARGET_CTAS = 160
 QSA_DECODE_TOKENS_PER_SPLIT = 32
 # The batch bound in sm70_qsa_combine.cuh: several requests' verify rows.
-_NATIVE_COMBINE_MAX_BATCH = 64
+_NATIVE_COMBINE_MAX_BATCH = 256
 
 
 def sm70_cuda_decode_enabled() -> bool:
@@ -218,7 +218,7 @@ def sm70_cuda_qsa_decode(
     )
     if (
         1 <= batch <= _NATIVE_COMBINE_MAX_BATCH
-        and heads == 6
+        and heads in (4, 6)
         and dim == 256
         and max_splits <= 160
         and torch.cuda.get_device_capability(q.device) == (7, 0)
@@ -256,11 +256,14 @@ def sm70_cuda_qsa_indexer_decode(
     score_scale,
     *,
     fill_unscored=True,
+    verify_group_size: int = 1,
 ):
     """Score compressed QSA index keys without Volta MMA head padding.
 
     The kernel writes positions below each row's context length only; with
-    ``fill_unscored`` the rest are -inf, as the TileLang scorer leaves them."""
+    ``fill_unscored`` the rest are -inf, as the TileLang scorer leaves them.
+    On SM70, ``verify_group_size`` 4 or 8 packs consecutive verify rows of one
+    request into a grouped HMMA tile."""
     ext = _load_sm70_cuda_decode_ops()
     if ext is None:
         raise RuntimeError("SM70 CUDA QSA indexer extension is unavailable.")
@@ -269,13 +272,35 @@ def sm70_cuda_qsa_indexer_decode(
         logits = torch.full(shape, -float("inf"), dtype=torch.float32, device=q.device)
     else:
         logits = torch.empty(shape, dtype=torch.float32, device=q.device)
-    ext.sm70_qsa_indexer_decode(
-        q.contiguous(),
-        k_cache.contiguous(),
-        page_table.to(dtype=torch.int32).contiguous(),
-        context_lens.to(dtype=torch.int32).contiguous(),
-        int(max_model_len),
-        float(score_scale),
-        logits,
-    )
+    q_c = q.contiguous()
+    k_c = k_cache.contiguous()
+    page_table_i32 = page_table.to(dtype=torch.int32).contiguous()
+    context_lens_i32 = context_lens.to(dtype=torch.int32).contiguous()
+    if (
+        verify_group_size in (4, 8)
+        and q_c.shape[0] > 0
+        and q_c.shape[0] % verify_group_size == 0
+        and not envs.SGLANG_SM70_IDX_WMMA_LEGACY.get()
+        and hasattr(ext, "sm70_qsa_indexer_decode_grouped")
+    ):
+        ext.sm70_qsa_indexer_decode_grouped(
+            q_c,
+            k_c,
+            page_table_i32,
+            context_lens_i32,
+            int(max_model_len),
+            float(score_scale),
+            int(verify_group_size),
+            logits,
+        )
+    else:
+        ext.sm70_qsa_indexer_decode(
+            q_c,
+            k_c,
+            page_table_i32,
+            context_lens_i32,
+            int(max_model_len),
+            float(score_scale),
+            logits,
+        )
     return logits

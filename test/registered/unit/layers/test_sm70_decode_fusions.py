@@ -549,6 +549,150 @@ class TestSm70DecodeFusionGates(CustomTestCase):
             {_decode_cuda._NATIVE_COMBINE_MAX_BATCH},
         )
 
+    def test_qsa_combine_dispatches_gated_and_checks_gate_layout(self):
+        from sglang.kernels.ops.attention import sm70_qsa_combine
+
+        calls = []
+
+        class Module:
+            def combine(self, *args):
+                calls.append(("plain", args))
+
+            def combine_gated(self, *args):
+                calls.append(("gated", args))
+
+        batch, heads, splits = 2, 4, 80
+        partial = torch.empty(batch, splits, heads, 256, dtype=torch.float16)
+        lse = torch.empty(batch, splits, heads, dtype=torch.float32)
+        lengths = torch.tensor([100, 50], dtype=torch.int32)
+        with patch.object(sm70_qsa_combine, "_module", lambda: Module()):
+            out = sm70_qsa_combine.combine(partial, lse, lengths, 512, 32)
+        kind, args = calls[-1]
+        self.assertEqual(kind, "plain")
+        self.assertIs(args[0], partial)
+        self.assertIs(args[1], lse)
+        self.assertIs(args[2], lengths)
+        self.assertEqual(tuple(args[3].shape), (batch, heads, 256))
+        self.assertEqual(args[4:], (512, 32))
+        self.assertIs(out, args[3])
+
+        class Gate:
+            is_cuda = True
+            dtype = torch.float16
+            ndim = 3
+            shape = (batch, heads, 256)
+
+            def stride(self, dim):
+                return (heads * 256, 256, 1)[dim]
+
+        gate = Gate()
+        with patch.object(sm70_qsa_combine, "_module", lambda: Module()):
+            out = sm70_qsa_combine.combine(partial, lse, lengths, 512, 32, gate=gate)
+        kind, args = calls[-1]
+        self.assertEqual(kind, "gated")
+        self.assertIs(args[3], gate)
+        self.assertEqual(tuple(args[4].shape), (batch, heads, 256))
+        self.assertEqual(args[5:], (512, 32))
+        self.assertIs(out, args[4])
+
+        bad_gates = {
+            "cpu": torch.empty(batch, heads, 256, dtype=torch.float16),
+            "dtype": SimpleNamespace(
+                is_cuda=True,
+                dtype=torch.float32,
+                ndim=3,
+                shape=(batch, heads, 256),
+                stride=lambda dim: (heads * 256, 256, 1)[dim],
+            ),
+            "shape": SimpleNamespace(
+                is_cuda=True,
+                dtype=torch.float16,
+                ndim=3,
+                shape=(batch, heads, 128),
+                stride=lambda dim: (heads * 256, 256, 1)[dim],
+            ),
+            "last stride": SimpleNamespace(
+                is_cuda=True,
+                dtype=torch.float16,
+                ndim=3,
+                shape=(batch, heads, 256),
+                stride=lambda dim: (heads * 512, 512, 2)[dim],
+            ),
+        }
+        for name, bad in bad_gates.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                sm70_qsa_combine.combine(partial, lse, lengths, 512, 32, gate=bad)
+
+    def test_fast_topk_splitk_dispatch_covers_small_batch_boundaries(self):
+        from sglang.kernels.ops.attention import fast_topk as fast_topk_mod
+
+        calls = []
+
+        class Module:
+            def fast_topk(self, *args):
+                calls.append(("single", args))
+
+            def fast_topk_splitk(self, *args):
+                calls.append(("splitk", args))
+
+            def fast_topk_f16(self, *args):
+                calls.append(("f16", args))
+
+        ws = (object(), object(), object(), object())
+
+        def run(batch, width, *, dtype=torch.float32, env_on=True, workspace=ws):
+            calls.clear()
+            score = torch.empty(batch, width, dtype=dtype)
+            lengths = torch.ones(batch, dtype=torch.int32)
+            starts = torch.zeros(batch, dtype=torch.int32)
+            with (
+                patch.object(
+                    fast_topk_mod, "_jit_fast_topk_module", lambda topk: Module()
+                ),
+                patch.object(
+                    fast_topk_mod, "_get_splitk_workspace", lambda device: workspace
+                ),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    lambda device: SimpleNamespace(multi_processor_count=80),
+                ),
+                envs.SGLANG_FAST_TOPK_SPLITK.override(env_on),
+            ):
+                out = fast_topk_mod.fast_topk(score, lengths, 512, row_starts=starts)
+            return out, calls[-1]
+
+        out, (kind, args) = run(4, 4096)
+        self.assertEqual(kind, "splitk")
+        self.assertEqual(tuple(out.shape), (4, 512))
+        self.assertEqual(tuple(args[2].shape), (4, 512))
+        self.assertEqual(args[8], 40)
+        for ws_tensor, expect in zip(args[4:8], ws):
+            self.assertIs(ws_tensor, expect)
+
+        _, (kind, args) = run(10, 4096)
+        self.assertEqual(kind, "splitk")
+        self.assertEqual(args[8], 16)
+
+        _, (kind, args) = run(32, 4096)
+        self.assertEqual(kind, "splitk")
+        self.assertEqual(args[8], 5)
+
+        for batch, width, dtype, env_on, example, expected in (
+            (33, 4096, torch.float32, True, ws, "single"),
+            (4, 4095, torch.float32, True, ws, "single"),
+            (4, 4096, torch.float16, True, ws, "f16"),
+            (4, 4096, torch.float32, False, ws, "single"),
+            (4, 4096, torch.float32, True, None, "single"),
+        ):
+            with self.subTest(
+                batch=batch, width=width, dtype=dtype, env_on=env_on, ws=example
+            ):
+                _, (kind, _) = run(
+                    batch, width, dtype=dtype, env_on=env_on, workspace=example
+                )
+                self.assertEqual(kind, expected)
+
     def test_gdn_verify_small_value_tile_covers_every_mtp_chain_length(self):
         """The 48-CTA default launch is the slow one on V100, so each supported
         MTP verify length must select a narrower value tile, and nothing else

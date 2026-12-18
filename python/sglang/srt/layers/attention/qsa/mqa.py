@@ -742,6 +742,7 @@ def qsa_mqa_decode(
     score_scale: Optional[float] = None,
     *,
     min_scored_len: int = 0,
+    verify_group_size: int = 1,
 ) -> torch.Tensor:
     if (
         q.is_cuda
@@ -763,6 +764,7 @@ def qsa_mqa_decode(
             max_model_len,
             float(score_scale or math.sqrt(q.shape[2])),
             fill_unscored=min_scored_len == 0,
+            verify_group_size=verify_group_size,
         )
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_decode(

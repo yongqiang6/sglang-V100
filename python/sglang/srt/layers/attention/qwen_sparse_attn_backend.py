@@ -310,6 +310,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
         self._sm70_dense_decode: Optional[qsa_sm70.DenseDecode] = None
+        if isinstance(self.device, (torch.device, str)):
+            device = torch.device(self.device)
+            if device.type == "cuda" and torch.cuda.is_available():
+                from sglang.kernels.ops.attention.fast_topk import (
+                    ensure_fast_topk_splitk_pool,
+                )
+
+                ensure_fast_topk_splitk_pool(device)
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:

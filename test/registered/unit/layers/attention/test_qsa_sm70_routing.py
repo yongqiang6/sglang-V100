@@ -134,6 +134,127 @@ class TestQSASM70Routing(CustomTestCase):
             self.assertEqual(QSAIndexer._decode_query_heads(other, _CPU), 16)
         self.assertEqual(QSAIndexer._decode_query_heads(exact, _CPU), 8)
 
+    def test_grouped_indexer_verify_dispatches_only_supported_groups(self):
+        """The grouped HMMA indexer kernel reads G consecutive verify rows as one
+        tile, so it runs only for G in {4, 8} with whole rows and not when the
+        legacy row-wise path is selected."""
+        from sglang.kernels.ops.attention.tilelang_fa_v100 import _decode_cuda
+
+        calls = []
+
+        class FakeExt:
+            def sm70_qsa_indexer_decode(self, *args):
+                calls.append(("row", args))
+
+            def sm70_qsa_indexer_decode_grouped(self, *args):
+                calls.append(("group", args))
+
+        def run(rows, group, *, legacy=False):
+            calls.clear()
+            q = torch.zeros(rows, 4, 128, dtype=torch.float16)
+            k = torch.zeros(4, 4, 1, 128, dtype=torch.float16)
+            page_table = torch.zeros(rows, 4, dtype=torch.int32)
+            lengths = torch.ones(rows, dtype=torch.int32)
+            with (
+                patch.object(
+                    _decode_cuda, "_load_sm70_cuda_decode_ops", lambda: FakeExt()
+                ),
+                envs.SGLANG_SM70_IDX_WMMA_LEGACY.override(legacy),
+            ):
+                out = _decode_cuda.sm70_cuda_qsa_indexer_decode(
+                    q,
+                    k,
+                    page_table,
+                    lengths,
+                    64,
+                    128**0.5,
+                    fill_unscored=True,
+                    verify_group_size=group,
+                )
+            return out, calls[-1]
+
+        out, (kind, args) = run(8, 4)
+        self.assertEqual(kind, "group")
+        self.assertEqual(args[6], 4)
+        self.assertEqual(tuple(out.shape), (8, 64))
+        self.assertTrue(torch.isneginf(out).all())
+
+        out, (kind, args) = run(8, 8)
+        self.assertEqual(kind, "group")
+        self.assertEqual(args[6], 8)
+
+        for rows, group, legacy in (
+            (8, 4, True),
+            (6, 4, False),
+            (8, 2, False),
+            (8, 1, False),
+        ):
+            with self.subTest(rows=rows, group=group, legacy=legacy):
+                _, (kind, _) = run(rows, group, legacy=legacy)
+                self.assertEqual(kind, "row")
+
+    def test_indexer_verify_grouping_requires_whole_target_verify_rows(self):
+        """Target verify packs one request's draft tokens as consecutive rows;
+        only those whole groups of 4 or 8 may use the grouped HMMA kernel."""
+        from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+
+        def run(mode, rows, draft_token_num):
+            captured = []
+            q = torch.zeros(rows, 4, 128, dtype=torch.float16)
+            token_k = torch.zeros(rows, 1, 128, dtype=torch.float16)
+            cache = torch.zeros(4, 4, 1, 128, dtype=torch.float16)
+            page_table = torch.zeros(rows, 4, dtype=torch.int32)
+            lengths = torch.ones(rows, dtype=torch.int32)
+            metadata = SimpleNamespace(
+                decode_logical_positions=torch.arange(rows, dtype=torch.int32),
+                pending_ring_slots=torch.zeros(rows, dtype=torch.int32),
+                compress_member_rows=None,
+                token_to_kv_pool=None,
+                defer_block_expansion=False,
+                get_token_to_batch_idx=lambda: torch.arange(rows, dtype=torch.int32),
+                get_decode_mqa_inputs=lambda layer_id: (
+                    cache,
+                    page_table,
+                    lengths,
+                    64,
+                ),
+                get_seqlens_int32=lambda: lengths,
+            )
+            forward_batch = SimpleNamespace(
+                forward_mode=mode,
+                spec_info=(
+                    None
+                    if draft_token_num is None
+                    else SimpleNamespace(draft_token_num=draft_token_num)
+                ),
+            )
+            indexer = SimpleNamespace(
+                layer_id=0,
+                _decode_query_heads=lambda device: 4,
+                project_qk=lambda *args, **kwargs: (q, token_k, False),
+                update_key_state_and_compress=lambda *args, **kwargs: None,
+                select_decode_tokens=lambda *args, **kwargs: captured.append(
+                    kwargs["verify_group_size"]
+                )
+                or torch.empty(0),
+            )
+            QSAIndexer._forward_impl(
+                indexer,
+                torch.zeros(rows, 4),
+                torch.arange(rows),
+                forward_batch,
+                metadata,
+            )
+            return captured[-1]
+
+        self.assertEqual(run(ForwardMode.TARGET_VERIFY, 8, 4), 4)
+        self.assertEqual(run(ForwardMode.TARGET_VERIFY, 8, 8), 8)
+        self.assertEqual(run(ForwardMode.TARGET_VERIFY, 6, 4), 1)
+        self.assertEqual(run(ForwardMode.TARGET_VERIFY, 8, 3), 1)
+        self.assertEqual(run(ForwardMode.DRAFT_EXTEND_V2, 8, 4), 1)
+        self.assertEqual(run(ForwardMode.DECODE, 8, None), 1)
+        self.assertEqual(run(ForwardMode.DECODE, 8, 4), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

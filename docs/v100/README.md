@@ -13,7 +13,7 @@ what still needs a V100 to validate.
 | 4 | GDN: TileLang linear-attention backend, Triton chunk retune, FP16 Mamba state on SM70 | Done |
 | 5 | Quantization: Marlin-V100 GPTQ/AWQ/FP8; TurboMind FP16 MoE, block-FP8 W8A16 and AWQ W4A16; QPN8 FP8 decode | Done |
 | 6 | Speculative decoding on upstream DFlash v2 / DSpark | Done (TileLang native verify not ported) |
-| 7 | Qwen3.8 Flash Next (QSA, PLE, NVFP4), PCIe custom all-reduce, MiniMax-H3 on V100 | Done (fork decode kernels, prefill Marlin geometry and greedy TP top-1 ported) |
+| 7 | Qwen3.8 Flash Next (QSA, PLE, NVFP4), PCIe custom all-reduce, MiniMax-H3 on V100 | Done (fork decode kernels, QSA long-context decode pieces, prefill Marlin geometry and greedy TP top-1 ported) |
 
 ## Why CUDA 12.8 with torch cu126
 
@@ -379,6 +379,15 @@ upstream's QSA code; the routing lives in
   reads them unpadded.
 - Pages are 16 tokens (64 elsewhere), so a ratio-4 compressed page is 4 rows,
   which the TileLang scorer now accepts on SM70.
+- Long-context indexer and top-k decode: `fast_topk` uses the fork's V2
+  8-way bank-replicated histograms, with an 80-SM multi-CTA split-K path for
+  batches up to 32 and score widths of 4096 or more (`SGLANG_FAST_TOPK_SPLITK=0`
+  restores the single-CTA path) and an FP16 input path via `fast_topk_f16`.
+  The SM70 indexer scorer groups whole target-verify rows (`draft_token_num` 4
+  or 8) into the native `hmma.884` four-warp kernel
+  (`SGLANG_SM70_IDX_WMMA_LEGACY=1` restores row-wise scoring). The native QSA
+  split combine accepts up to 256 rows for 4 or 6 heads, with an optional fused
+  sigmoid gate variant.
 - PLE: the N-gram table is offloaded to host memory by default even at FP16
   (it does not fit a 32 GB V100 next to the weights), and the host gather
   decodes its FP8 bytes as Triton's software `fp8e4b15` times 256, which is
@@ -523,10 +532,11 @@ measured on a V100 yet, each with a switch for A/B runs:
   Both paths require the exact FP16 HC shape and are off by default; the
   sharded mix keeps the full weights for rows above eight.
 
-The native QSA split combine also takes up to 64 rows, and the draft's FP16
-MoE keeps buffers for as many, which is 16 requests x 4 draft tokens. The
-few-row GEMM stays at seven rows; larger batches use cuBLAS. Chunked launches
-compute each row exactly as a single request's launch does.
+The native QSA split combine accepts up to 256 rows and 4 or 6 heads
+(including an optional sigmoid gate); the draft's FP16 MoE keeps buffers for 64
+rows, which is 16 requests x 4 draft tokens. The few-row GEMM stays at seven
+rows; larger batches use cuBLAS. Chunked launches compute each row exactly as
+a single request's launch does.
 
 With the MoE, hyper-connection and QSA paths above (four-row hyper-connection
 launches), 4 concurrent requests were reported at 239 tok/s on 4x V100 PCIe,
@@ -626,6 +636,27 @@ Done without V100 hardware:
   branch-sharded HC path; upstream already has the `seq_lens_cpu=None`
   pass-through, fused QSA output gate, topk-1 chain constants and single-launch
   replay metadata that superseded `mamba_replay_metadata`.
+- Rank 7 QSA long-context decode: the fast_topk V2 module builds through the
+  local GPU loader and matches `torch.topk` values and indices for 512 and
+  2048, FP32/FP16 inputs, non-zero row starts, single-CTA and split-K paths,
+  and CUDA graph replay. The QSA combine kernel matches a PyTorch reference for
+  4 and 6 heads, batches 1 to 256, clamped lengths, and contiguous or strided
+  gates (gated and ungated). The grouped HMMA indexer verify kernel builds
+  through torch's extension loader and matches the row-wise kernel and a
+  PyTorch reference for group sizes 4 and 8, varying per-row context lengths,
+  odd widths and multi-tile grid-stride loops. `test_qsa_sm70_routing.py` and
+  `test_sm70_decode_fusions.py` cover grouped verify dispatch and whole-row
+  grouping, fast_topk split-K boundaries, and combine gate validation on CPU.
+  Not run on a V100 in this tree.
+- Rank 7 pieces left out: direct compressed-512 decode (fork's compressed-g4
+  decode kernel, direct block indices/`return_block_indices`, `eff_sel=2051`
+  and graph fixes, plus the pending QSA output-gate hook that would call the
+  gated combine), grouped QSA HMMA prefill (the zero-copy plan, 7-bucket plan,
+  exact bmax32 TopK, parallel warp-independent singletons and 1024-thread
+  plan), and MQA HMMA prefill (`sm70_qsa_mqa_prefill` and its
+  `qsa_mqa_prefill` hook). These mainly affect prefill/TTFT; the grouped
+  combine's gated entry point is ported and tested but not yet wired into the
+  attention output gate.
 - Step 6: in the Triton interpreter, FP16-state chain verify equals T
   sequential decodes bit for bit (23.6% of outputs differ without the reload),
   and the SM70 BV=8 verify launch equals BV=32
