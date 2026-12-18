@@ -12,6 +12,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
+from sglang.srt.environ import envs
 
 
 @lru_cache(None)
@@ -187,6 +188,7 @@ class GatedResidual(HyperConnectionBase):
             and torch.cuda.get_device_capability() == (7, 0)
         )
         self._sm70_inject_gate = False
+        self._sm70_has_inject = bool(use_combine)
         if use_combine:
             self.block_inject_weight = nn.Linear(
                 self.hidden_size * self.hc_count,
@@ -266,6 +268,36 @@ class GatedResidual(HyperConnectionBase):
             self.input_mix_weight_up.weight,
         )
 
+    def _sm70_sharded_hc_runtime(self, hyper_input_normed: torch.Tensor):
+        if not envs.SGLANG_SM70_SHARDED_HC.get() or not self._sm70_has_inject:
+            return None
+        from sglang.kernels.ops.gemm import sm70_hc_sharded
+
+        if not sm70_hc_sharded.mix_supported(
+            hyper_input_normed,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            self.block_inject_weight.weight,
+        ):
+            return None
+        from sglang.srt.distributed import get_tp_group
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        if (
+            parallel.tp_size != 4
+            or parallel.attn_tp_size != 4
+            or is_dp_attention_enabled()
+            or not get_moe_a2a_backend().is_none()
+        ):
+            return None
+        group = get_tp_group()
+        if group.world_size != 4:
+            return None
+        return group
+
     def _sm70_mix_forward(
         self, hyper_input_normed: torch.Tensor
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -331,7 +363,28 @@ class GatedResidual(HyperConnectionBase):
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
         partials = None
-        if self._sm70_mix and self._sm70_mix_supported(hyper_input_normed):
+        sm70_mix_ok = self._sm70_mix and self._sm70_mix_supported(
+            hyper_input_normed
+        )
+        sharded_group = (
+            self._sm70_sharded_hc_runtime(hyper_input_normed)
+            if sm70_mix_ok
+            else None
+        )
+        if sharded_group is not None:
+            from sglang.kernels.ops.gemm import sm70_hc_sharded
+
+            mixed_input, partials = sm70_hc_sharded.sharded_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.block_inject_weight.weight,
+                sharded_group.rank_in_group,
+                sharded_group.all_reduce,
+            )
+            if hyper_input_normed.shape[0] < 2:
+                partials = None
+        elif sm70_mix_ok:
             mixed_input, partials = self._sm70_mix_forward(hyper_input_normed)
         elif (
             self._jit_mix_ok
@@ -437,6 +490,20 @@ class GatedResidual(HyperConnectionBase):
                 next_norm.weight,
                 next_norm.variance_epsilon,
             )
+        if next_norm is not None:
+            from sglang.kernels.ops.elementwise import sm70_hc_combine_norm
+
+            fused_residuals = (
+                residuals[:2]
+                if len(residuals) == 3 and residuals[2] is None
+                else residuals
+            )
+            if sm70_hc_combine_norm.supported(
+                self, block_output, fused_residuals, next_norm
+            ):
+                return sm70_hc_combine_norm.combine_norm(
+                    self, block_output, fused_residuals, next_norm
+                )
         return self.combine(block_output, residuals), None
 
     def combine(

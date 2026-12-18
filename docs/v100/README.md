@@ -465,6 +465,13 @@ measured on a V100 yet, each with a switch for A/B runs:
 - The GDN verify projections can run the same way, but stay off by default:
   cuBLAS reads those weights once for the whole batch.
   `SGLANG_SM70_GDN_PROJ_MAX_ROWS=32` tries it.
+- Opt-in HC decode fusions: `SGLANG_SM70_HC_COMBINE_NORM=1` fuses the gate
+  combine with the following per-branch Gemma RMSNorm in one SM70 kernel;
+  `SGLANG_SM70_SHARDED_HC=1` shards the FP16 mix across four TP ranks (one
+  stream per rank, up to eight rows), with partials summed by the TP
+  all-reduce (the ring4 communicator with `SGLANG_ENABLE_RING4_ALL_REDUCE=1`).
+  Both paths require the exact FP16 HC shape and are off by default; the
+  sharded mix keeps the full weights for rows above eight.
 
 The native QSA split combine also takes up to 64 rows, and the draft's FP16
 MoE keeps buffers for as many, which is 16 requests x 4 draft tokens. The

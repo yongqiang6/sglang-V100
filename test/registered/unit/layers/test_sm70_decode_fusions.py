@@ -10,8 +10,13 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.ops.elementwise import qwen4_gate
-from sglang.kernels.ops.gemm import sm70_dense_gemv, sm70_hc_mix, sm70_qwen_fusions
+from sglang.kernels.ops.elementwise import qwen4_gate, sm70_hc_combine_norm
+from sglang.kernels.ops.gemm import (
+    sm70_dense_gemv,
+    sm70_hc_mix,
+    sm70_hc_sharded,
+    sm70_qwen_fusions,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers import greedy_tp_top1
 from sglang.srt.layers.hyperconnection import GatedResidual
@@ -420,6 +425,228 @@ class TestSm70DecodeFusionGates(CustomTestCase):
                 ),
                 ("sm70", None),
             )
+
+    def test_sm70_hc_combine_norm_gate_and_dispatch(self):
+        """The fused combine+norm path takes only its FP16 SM70 shape and is
+        opt-in; the existing combine path stays unchanged while disabled."""
+        layer = SimpleNamespace(
+            hc_count=4,
+            hidden_size=2560,
+            block_inject_weight=SimpleNamespace(weight=_CudaTensor(4, 10240)),
+        )
+        y = _CudaTensor(4, 2560)
+        residual = _CudaTensor(4, 10240)
+        normed = _CudaTensor(4, 10240)
+        norm = SimpleNamespace(
+            group_size=2560,
+            weight=_CudaTensor(10240),
+            variance_epsilon=1e-6,
+        )
+        partials = _CudaTensor(4, 8, 4, dtype=torch.float32)
+        with _on_sm70():
+            self.assertFalse(
+                sm70_hc_combine_norm.supported(layer, y, (residual, normed), norm)
+            )
+            with envs.SGLANG_SM70_HC_COMBINE_NORM.override(True):
+                self.assertTrue(
+                    sm70_hc_combine_norm.supported(
+                        layer, y, (residual, normed), norm
+                    )
+                )
+                self.assertTrue(
+                    sm70_hc_combine_norm.supported(
+                        layer, y, (residual, normed, partials), norm
+                    )
+                )
+                rejected = {
+                    "wrong group": (
+                        layer,
+                        y,
+                        (residual, normed),
+                        SimpleNamespace(
+                            group_size=5120,
+                            weight=_CudaTensor(10240),
+                            variance_epsilon=1e-6,
+                        ),
+                    ),
+                    "too many rows": (
+                        layer,
+                        _CudaTensor(129, 2560),
+                        (_CudaTensor(129, 10240), _CudaTensor(129, 10240)),
+                        norm,
+                    ),
+                    "bf16": (
+                        layer,
+                        _CudaTensor(4, 2560, dtype=torch.bfloat16),
+                        (
+                            _CudaTensor(4, 10240, dtype=torch.bfloat16),
+                            _CudaTensor(4, 10240, dtype=torch.bfloat16),
+                        ),
+                        norm,
+                    ),
+                    "bad partials": (
+                        layer,
+                        y,
+                        (residual, normed, _CudaTensor(4, 8, 4)),
+                        norm,
+                    ),
+                }
+            with envs.SGLANG_SM70_HC_COMBINE_NORM.override(True):
+                for label, args in rejected.items():
+                    self.assertFalse(
+                        sm70_hc_combine_norm.supported(*args), label
+                    )
+
+        layer._gate_stream = None
+        layer.combine = lambda output, residuals: "fallback"
+        block_output = _CudaTensor(4, 2560)
+        with (
+            _on_sm70(),
+            envs.SGLANG_SM70_HC_COMBINE_NORM.override(True),
+            patch.object(
+                sm70_hc_combine_norm,
+                "combine_norm",
+                lambda layer_, y_, residuals_, norm_: (
+                    "fused",
+                    len(residuals_),
+                ),
+            ),
+        ):
+            self.assertEqual(
+                GatedResidual.combine_and_normalize(
+                    layer, block_output, (residual, normed, None), norm
+                ),
+                ("fused", 2),
+            )
+            self.assertEqual(
+                GatedResidual.combine_and_normalize(
+                    layer, block_output, (residual, normed, partials), norm
+                ),
+                ("fused", 3),
+            )
+
+    def test_sm70_sharded_hc_gate_and_sequence(self):
+        """Sharded HC admits only the four-rank FP16 decode rows and calls the
+        two ring all-reduces in down, post, up, sum order."""
+        x = _CudaTensor(4, 10240)
+        down = _CudaTensor(320, 10240)
+        up = _CudaTensor(10240, 320)
+        inject = _CudaTensor(4, 10240)
+        with _on_sm70():
+            self.assertFalse(
+                sm70_hc_sharded.mix_supported(x, down, up, inject)
+            )
+            with envs.SGLANG_SM70_SHARDED_HC.override(True):
+                self.assertTrue(
+                    sm70_hc_sharded.mix_supported(x, down, up, inject)
+                )
+                rejected = {
+                    "nine rows": sm70_hc_sharded.mix_supported(
+                        _CudaTensor(9, 10240), down, up, inject
+                    ),
+                    "bf16": sm70_hc_sharded.mix_supported(
+                        _CudaTensor(4, 10240, dtype=torch.bfloat16),
+                        down,
+                        up,
+                        inject,
+                    ),
+                    "bad down": sm70_hc_sharded.mix_supported(
+                        x, _CudaTensor(256, 10240), up, inject
+                    ),
+                    "bad inject": sm70_hc_sharded.mix_supported(
+                        x, down, up, _CudaTensor(4, 10240, dtype=torch.bfloat16)
+                    ),
+                }
+                for label, accepted in rejected.items():
+                    self.assertFalse(accepted, label)
+        with _on_sm70(False), envs.SGLANG_SM70_SHARDED_HC.override(True):
+            self.assertFalse(
+                sm70_hc_sharded.mix_supported(x, down, up, inject)
+            )
+
+        calls = []
+
+        class _Module:
+            def down_partial(self, x_, w_, out_, rank_):
+                calls.append(("down", tuple(x_.shape), rank_))
+
+            def post(self, down_sum_, x_, inject_, down_silu_, partials_):
+                calls.append(("post", tuple(down_sum_.shape), tuple(partials_.shape)))
+
+            def up_partial(self, down_silu_, w_, x_, out_, rank_):
+                calls.append(("up", tuple(down_silu_.shape), rank_))
+
+        def all_reduce(t):
+            calls.append(("all_reduce", tuple(t.shape)))
+            return t
+
+        rows = 4
+        x_cpu = torch.zeros(rows, 10240, dtype=torch.float16)
+        down_cpu = torch.zeros(320, 10240, dtype=torch.float16)
+        up_cpu = torch.zeros(10240, 320, dtype=torch.float16)
+        inject_cpu = torch.zeros(4, 10240, dtype=torch.float16)
+        with patch.object(sm70_hc_sharded, "_module", lambda: _Module()):
+            mixed, partials = sm70_hc_sharded.sharded_mix(
+                x_cpu, down_cpu, up_cpu, inject_cpu, 2, all_reduce
+            )
+        self.assertEqual(tuple(mixed.shape), (rows, 2560))
+        self.assertEqual(tuple(partials.shape), (rows, 8, 4))
+        self.assertEqual(
+            calls,
+            [
+                ("down", (rows, 10240), 2),
+                ("all_reduce", (rows, 320)),
+                ("post", (rows, 320), (rows, 8, 4)),
+                ("up", (rows, 320), 2),
+                ("all_reduce", (rows, 2560)),
+            ],
+        )
+
+    def test_sm70_sharded_hc_mix_dispatch(self):
+        """The sharded branch replaces only the SM70 mix, passes the TP rank
+        and all-reduce, and drops gate partials for a single row."""
+        down = SimpleNamespace(weight=_CudaTensor(320, 10240))
+        up = SimpleNamespace(weight=_CudaTensor(10240, 320))
+        inject = SimpleNamespace(weight=_CudaTensor(4, 10240))
+        group = SimpleNamespace(rank_in_group=2, all_reduce=lambda t: t)
+        layer = SimpleNamespace(
+            hc_count=4,
+            hidden_size=2560,
+            params_dtype=torch.float16,
+            config=SimpleNamespace(hc_per_branch_norm=True),
+            _sm70_mix=True,
+            _sm70_mix_supported=lambda x: True,
+            _sm70_sharded_hc_runtime=lambda x: group,
+            _gate_stream=None,
+            input_mix_weight_down=down,
+            input_mix_weight_up=up,
+            block_inject_weight=inject,
+        )
+        calls = []
+
+        def sharded_mix(x, down, up, inject, rank, all_reduce):
+            calls.append((tuple(x.shape), rank))
+            rows = x.shape[0]
+            return (
+                torch.zeros(rows, 2560, dtype=torch.float16),
+                torch.zeros(rows, 8, 4, dtype=torch.float32),
+            )
+
+        for rows in (4, 1):
+            hyper = torch.zeros(rows, 10240, dtype=torch.float16)
+            normed = torch.zeros_like(hyper)
+            with patch.object(sm70_hc_sharded, "sharded_mix", sharded_mix):
+                mixed, residuals = GatedResidual.mix(
+                    layer, hyper, normalized_input=normed
+                )
+            self.assertEqual(tuple(mixed.shape), (rows, 2560))
+            self.assertIs(residuals[0], hyper)
+            self.assertIs(residuals[1], normed)
+            self.assertEqual(residuals[2] is None, rows == 1)
+        self.assertEqual(
+            calls,
+            [((4, 10240), 2), ((1, 10240), 2)],
+        )
 
     def test_greedy_tp_top1_matches_the_gathered_argmax(self):
         """Exchanging one candidate per rank must give the argmax of the full
