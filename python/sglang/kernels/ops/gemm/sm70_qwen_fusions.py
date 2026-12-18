@@ -109,7 +109,12 @@ def _qkvzba_module(rows: int):
         "sm70_qwen_gdn",
         str(rows),
         cuda_files=["gemm/sm70_qwen_gdn.cuh"],
-        cuda_wrappers=[("run", f"sglang::sm70_qwen_gdn::run<{rows},64>")],
+        cuda_wrappers=[
+            (
+                "run",
+                f"sglang::sm70_qwen_gdn::run<{rows},128,2560,2560,1536,12,64>",
+            )
+        ],
     )
 
 

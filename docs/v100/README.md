@@ -412,8 +412,12 @@ hooks in upstream's restructured code:
 - Dense GEMV and few-row GEMM (`kernels/ops/gemm/sm70_dense_gemv.py`): FP16
   projections at one row, and at two to seven rows for MTP verify, for the
   fork's measured TP4 shapes (attention and GDN projections, shared expert,
-  router, LM head shard). `UnquantizedLinearMethod` and the LM head take them
-  for bias-free, aligned inputs; other shapes stay on cuBLAS.
+  router, LM head shard). The two-to-seven-row kernels use the fork's V2
+  layout: hoisted weight FP16-to-FP32 conversion, streaming `__ldcs` weight
+  loads, 8/16/32/64/128/256-lane K parallelism with cross-warp reduction,
+  optional two-row weight reuse and prefetch; rows 3/5/6/7 reuse the tuned
+  four-row launch geometry. `UnquantizedLinearMethod` and the LM head take
+  them for bias-free, aligned inputs; other shapes stay on cuBLAS.
   `SGLANG_SM70_DENSE_GEMV=0` turns them off.
 - Hyper-connection mix (`sm70_hc_mix.py`): down projection with SiLU, then an
   up projection fusing sigmoid, multiply and the stream mean, in place of the
@@ -421,7 +425,9 @@ hooks in upstream's restructured code:
   up the down projection also computes the combine's inject-gate partials.
 - Qwen projections (`sm70_qwen_fusions.py`): the shared expert's gate_up with
   SiLU-and-mul, the GDN qkvz + ba projections in one launch at decode, and at
-  MTP verify both projections written straight into the split GDN inputs.
+  MTP verify both projections written straight into the split GDN inputs. The
+  two-to-seven-row GDN projection uses the V2 128-thread/64-lane kernel with
+  shared-memory cross-warp reduction and streaming weight loads.
 - GDN decode (`kernels/ops/attention/linear/sm70_gdn_decode.py`): one-warp
   CUDA kernels for packed single-step decode (1 to 8 rows) and MTP target
   verify (draft chains with per-step FP16 state snapshots), replacing the
@@ -596,6 +602,13 @@ Done without V100 hardware:
 - MTP shard selection: `test_default_model_loader.py` covers index filtering,
   missing-required-shard failure, `Source` propagation and both the normal and
   prefetch-resolved weight iterator paths on CPU.
+- Rank 5 small-GEMM / Qwen-GDN V2: the JIT module builds through the local GPU
+  loader, and two-to-seven-row launches match torch FP32 matmul to FP16
+  rounding for the tuned 2560 shapes, including `L=128` shared reductions,
+  `R=2` row reuse, prefetch, and the `L=8/32` warp-reduction paths.
+  `test_sm70_decode_fusions.py` pins the launch geometry forwarded to the JIT
+  templates. HMMA dense/HC/GDN was left out; it targets M>=5, while single
+  stream MTP verify is four rows.
 - Rank 4 MTP/verify/GDN fusions: the JIT module builds through the local GPU
   loader and the new kernels were checked against the full-snapshot path on
   local GPU: compact ReplaySSM records replay bit-exactly into main and track

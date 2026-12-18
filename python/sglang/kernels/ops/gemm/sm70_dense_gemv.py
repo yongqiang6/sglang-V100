@@ -35,29 +35,33 @@ _LM_HEAD_MIN_ROWS = 32768
 _HIDDEN_SIZE = 2560
 _DEFAULT_GEMV_CONFIG = (64, 32, 8)
 
-# (rows, output features, input features) -> (threads, lanes per output row).
+# (rows, output features, input features) ->
+# (threads, lanes per output row, weight rows per group, prefetch).
+# Tuned on V100 in L2-cold CUDA graphs: L=64/128/256 splits K across warps to
+# fill the 80 SMs on small output widths, R=2 reuses the activation rows across
+# two weight rows, and prefetch overlaps the next weight vector when enabled.
 _SMALL_GEMM_CONFIGS = {
-    (2, 24, 2560): (64, 32),
-    (2, 640, 2560): (256, 32),
-    (2, 1, 2560): (64, 32),
-    (2, 2560, 2560): (128, 32),
-    (4, 24, 2560): (64, 32),
-    (4, 640, 2560): (128, 32),
-    (4, 2560, 2560): (64, 32),
-    (2, 4096, 2560): (256, 32),
-    (4, 4096, 2560): (64, 32),
-    (2, 3584, 2560): (64, 32),
-    (4, 3584, 2560): (64, 32),
-    (2, 2560, 1536): (64, 32),
-    (4, 2560, 1536): (128, 16),
-    (2, 320, 2560): (256, 32),
-    (4, 320, 2560): (256, 32),
-    (2, 2560, 160): (128, 8),
-    (4, 2560, 160): (128, 8),
-    (2, 512, 2560): (256, 32),
-    (4, 512, 2560): (256, 32),
-    (2, 62080, 2560): (128, 32),
-    (4, 62080, 2560): (128, 32),
+    (2, 24, 2560): (256, 256, 1, 0),
+    (2, 640, 2560): (256, 128, 1, 0),
+    (2, 1, 2560): (256, 256, 1, 0),
+    (2, 2560, 2560): (128, 128, 1, 0),
+    (4, 24, 2560): (256, 256, 1, 0),
+    (4, 640, 2560): (256, 128, 1, 0),
+    (4, 2560, 2560): (128, 128, 1, 0),
+    (2, 4096, 2560): (256, 128, 1, 0),
+    (4, 4096, 2560): (256, 128, 1, 0),
+    (2, 3584, 2560): (128, 128, 1, 0),
+    (4, 3584, 2560): (128, 128, 1, 0),
+    (2, 2560, 1536): (128, 32, 2, 1),
+    (4, 2560, 1536): (128, 32, 2, 1),
+    (2, 320, 2560): (256, 256, 1, 0),
+    (4, 320, 2560): (256, 256, 1, 0),
+    (2, 2560, 160): (128, 8, 1, 0),
+    (4, 2560, 160): (128, 8, 1, 0),
+    (2, 512, 2560): (256, 128, 1, 0),
+    (4, 512, 2560): (256, 128, 1, 0),
+    (2, 62080, 2560): (256, 128, 2, 0),
+    (4, 62080, 2560): (256, 128, 2, 0),
 }
 # The most rows one launch of the row-templated kernels takes. Rows are
 # requests x draft tokens; QSA caps the draft tokens at four.
@@ -146,15 +150,23 @@ def _gemv_module(threads: int, lanes: int, vector: int):
 
 
 @cache_once
-def _small_gemm_module(rows: int, threads: int, lanes: int):
+def _small_gemm_module(
+    rows: int, threads: int, lanes: int, rows_per_group: int, prefetch: int
+):
     return load_jit(
         "sm70_small_gemm",
         str(rows),
         str(threads),
         str(lanes),
+        str(rows_per_group),
+        str(prefetch),
         cuda_files=["gemm/sm70_small_gemm.cuh"],
         cuda_wrappers=[
-            ("run", f"sglang::sm70_small_gemm::run<{rows},{threads},{lanes}>")
+            (
+                "run",
+                f"sglang::sm70_small_gemm::run<{rows},{threads},{lanes},"
+                f"{rows_per_group},{prefetch}>",
+            )
         ],
     )
 
@@ -167,6 +179,10 @@ def linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         config = _GEMV_CONFIGS.get(tuple(weight.shape), _DEFAULT_GEMV_CONFIG)
         _gemv_module(*config).gemv(x, weight, out)
     else:
-        threads, lanes = _SMALL_GEMM_CONFIGS[(rows, *weight.shape)]
-        _small_gemm_module(rows, threads, lanes).run(x, weight, out)
+        threads, lanes, rows_per_group, prefetch = _SMALL_GEMM_CONFIGS[
+            (rows, *weight.shape)
+        ]
+        _small_gemm_module(rows, threads, lanes, rows_per_group, prefetch).run(
+            x, weight, out
+        )
     return out

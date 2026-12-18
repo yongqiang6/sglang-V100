@@ -459,6 +459,63 @@ class TestSm70DecodeFusionGates(CustomTestCase):
         self.assertIsNone(partials)
         self.assertTrue(torch.equal(result, mixed))
 
+    def test_small_gemm_and_gdn_wrappers_forward_tuned_launch(self):
+        """The V2 small-GEMM and GDN wrappers must pass the tuned launch
+        geometry (lanes, rows per group, prefetch) to the JIT templates."""
+        calls = []
+
+        class Module:
+            def run(self, *args):
+                calls.append(args)
+
+        def fake_small(rows, threads, lanes, rows_per_group, prefetch):
+            calls.append(("small", rows, threads, lanes, rows_per_group, prefetch))
+            return Module()
+
+        x4 = torch.empty(4, 2560, dtype=torch.float16)
+        w4 = torch.empty(4096, 2560, dtype=torch.float16)
+        with patch.object(sm70_dense_gemv, "_small_gemm_module", fake_small):
+            out = sm70_dense_gemv.linear(x4, w4)
+            # Rows 3/5/6/7 reuse the row-4 tuned launch.
+            out7 = sm70_dense_gemv.linear(
+                torch.empty(7, 1536, dtype=torch.float16),
+                torch.empty(2560, 1536, dtype=torch.float16),
+            )
+        self.assertEqual(tuple(out.shape), (4, 4096))
+        self.assertEqual(tuple(out7.shape), (7, 2560))
+        self.assertEqual(calls[0], ("small", 4, 256, 128, 1, 0))
+        self.assertIs(calls[1][0], x4)
+        self.assertEqual(calls[2], ("small", 7, 128, 32, 2, 1))
+
+        seen = {}
+
+        def fake_load_jit(name, *args, **kwargs):
+            seen["name"] = name
+            seen["args"] = args
+            seen["kwargs"] = kwargs
+            return Module()
+
+        with patch.object(sm70_qwen_fusions, "load_jit", fake_load_jit):
+            qkv, z, b, a = sm70_qwen_fusions.qkvzba(
+                torch.empty(5, 2560, dtype=torch.float16),
+                torch.empty(4096, 2560, dtype=torch.float16),
+                torch.empty(24, 2560, dtype=torch.float16),
+            )
+        self.assertEqual(seen["name"], "sm70_qwen_gdn")
+        self.assertEqual(
+            seen["kwargs"]["cuda_wrappers"],
+            [
+                (
+                    "run",
+                    "sglang::sm70_qwen_gdn::run<5,128,2560,2560,1536,12,64>",
+                )
+            ],
+        )
+        self.assertEqual(tuple(qkv.shape), (5, 2560))
+        self.assertEqual(tuple(z.shape), (5, 12, 128))
+        self.assertEqual(tuple(b.shape), (5, 12))
+        self.assertEqual(tuple(a.shape), (5, 12))
+
     def test_row_bounds_match_the_compiled_kernels(self):
         """Each kernel asserts its own row bound when it is built on a V100, so
         a Python gate that admits more rows fails there and nowhere else."""
