@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention.linear import sm70_gdn_decode
 from sglang.kernels.ops.elementwise import qwen4_gate, sm70_hc_combine_norm
 from sglang.kernels.ops.gemm import (
     sm70_dense_gemv,
@@ -31,7 +32,9 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 class _CudaTensor:
     """The metadata the gates read from a CUDA tensor, without a GPU."""
 
-    def __init__(self, *shape, dtype=torch.float16, contiguous=True, offset=0):
+    def __init__(
+        self, *shape, dtype=torch.float16, contiguous=True, offset=0, strides=None
+    ):
         self.shape = torch.Size(shape)
         self.ndim = len(shape)
         self.dtype = dtype
@@ -39,9 +42,29 @@ class _CudaTensor:
         self.device = torch.device("cuda", 0)
         self._contiguous = contiguous
         self._ptr = 1 << 20 | offset
+        if strides is None:
+            computed = []
+            stride = 1
+            for size in reversed(shape):
+                computed.append(stride)
+                stride *= size
+            self._strides = tuple(reversed(computed))
+        else:
+            self._strides = tuple(strides)
 
     def dim(self):
         return self.ndim
+
+    def numel(self):
+        count = 1
+        for size in self.shape:
+            count *= size
+        return count
+
+    def stride(self, dim=None):
+        if dim is None:
+            return self._strides
+        return self._strides[dim]
 
     def is_contiguous(self):
         return self._contiguous
@@ -52,6 +75,73 @@ class _CudaTensor:
 
 def _on_sm70(sm70: bool = True):
     return patch.object(sm70_dense_gemv, "_is_sm70_index", lambda index: sm70)
+
+
+def _packed_gdn_inputs(batch=1, h=4, hv=12, slots=3):
+    qkv_dim = 256 * h + 128 * hv
+    return {
+        "mixed_qkv": _CudaTensor(batch, qkv_dim),
+        "a": _CudaTensor(batch, hv),
+        "b": _CudaTensor(batch, hv),
+        "A_log": _CudaTensor(hv, dtype=torch.float32),
+        "dt_bias": _CudaTensor(hv, dtype=torch.float32),
+        "initial_state": _CudaTensor(slots, hv, 128, 128),
+        "out": _CudaTensor(batch, 1, hv, 128),
+        "ssm_state_indices": _CudaTensor(batch, dtype=torch.int32),
+    }
+
+
+def _can_packed(inputs=None, **overrides):
+    values = _packed_gdn_inputs() if inputs is None else dict(inputs)
+    values.update(overrides)
+    return sm70_gdn_decode.can_packed_decode(**values)
+
+
+def _verify_gdn_inputs(requests=1, steps=4, h=4, hv=12, slots=3):
+    tokens = requests * steps
+    return {
+        "A_log": _CudaTensor(hv, dtype=torch.float32),
+        "a": _CudaTensor(tokens, hv),
+        "dt_bias": _CudaTensor(hv, dtype=torch.float32),
+        "q": _CudaTensor(1, tokens, h, 128),
+        "k": _CudaTensor(1, tokens, h, 128),
+        "v": _CudaTensor(1, tokens, hv, 128),
+        "b": _CudaTensor(tokens, hv),
+        "initial_state_source": _CudaTensor(slots, hv, 128, 128),
+        "initial_state_indices": _CudaTensor(requests, dtype=torch.int32),
+        "intermediate_states_buffer": _CudaTensor(slots, steps, hv, 128, 128),
+        "intermediate_state_indices": _CudaTensor(requests, dtype=torch.int32),
+        "cu_seqlens": _CudaTensor(requests + 1, dtype=torch.int32),
+        "is_kda": False,
+        "retrieve_parent_token": None,
+        "lower_bound": None,
+        "cache_ring": False,
+        "match_cutedsl_decode": False,
+    }
+
+
+def _can_verify(inputs=None, **overrides):
+    values = _verify_gdn_inputs() if inputs is None else dict(inputs)
+    values.update(overrides)
+    return sm70_gdn_decode.can_verify(
+        values["A_log"],
+        values["a"],
+        values["dt_bias"],
+        values["q"],
+        values["k"],
+        values["v"],
+        values["b"],
+        values["initial_state_source"],
+        values["initial_state_indices"],
+        values["intermediate_states_buffer"],
+        values["intermediate_state_indices"],
+        values["is_kda"],
+        values["retrieve_parent_token"],
+        cu_seqlens=values["cu_seqlens"],
+        lower_bound=values["lower_bound"],
+        cache_ring=values["cache_ring"],
+        match_cutedsl_decode=values["match_cutedsl_decode"],
+    )
 
 
 class TestSm70DecodeFusionGates(CustomTestCase):
@@ -776,6 +866,300 @@ class TestSm70DecodeFusionGates(CustomTestCase):
             self.assertIsNone(split(ForwardMode.DECODE))
             self.assertIsNone(split(ForwardMode.EXTEND))
             self.assertIsNone(split(ForwardMode.TARGET_VERIFY, value_dim=4096))
+
+    def test_sm70_cuda_gdn_packed_decode_gate(self):
+        """Packed GDN decode admits only 1..8 FP16 rows with the dense state
+        and packed-QKV layouts the kernel indexes directly."""
+        with _on_sm70():
+            for batch in (1, 2, 8):
+                self.assertTrue(_can_packed(_packed_gdn_inputs(batch=batch)), batch)
+            rejected = {
+                "nine rows": _can_packed(_packed_gdn_inputs(batch=9)),
+                "zero rows": _can_packed(_packed_gdn_inputs(batch=0)),
+                "bf16 mixed_qkv": _can_packed(
+                    mixed_qkv=_CudaTensor(1, 2560, dtype=torch.bfloat16)
+                ),
+                "fp32 state": _can_packed(
+                    initial_state=_CudaTensor(
+                        3, 12, 128, 128, dtype=torch.float32
+                    )
+                ),
+                "bad qkv width": _can_packed(mixed_qkv=_CudaTensor(1, 2432)),
+                "state head stride": _can_packed(
+                    initial_state=_CudaTensor(
+                        3, 12, 128, 128, strides=(12 * 16384, 16384, 1, 128)
+                    ),
+                ),
+                "out rank": _can_packed(out=_CudaTensor(1, 12, 128)),
+                "strided out": _can_packed(
+                    out=_CudaTensor(1, 1, 12, 128, contiguous=False)
+                ),
+                "unaligned mixed_qkv": _can_packed(
+                    mixed_qkv=_CudaTensor(1, 2560, offset=2)
+                ),
+                "a shape": _can_packed(a=_CudaTensor(1, 10)),
+                "A_log dtype": _can_packed(
+                    A_log=_CudaTensor(12, dtype=torch.int32)
+                ),
+                "index dtype": _can_packed(
+                    ssm_state_indices=_CudaTensor(1, dtype=torch.float16)
+                ),
+            }
+            with envs.SGLANG_SM70_CUDA_GDN_DECODE.override(False):
+                rejected["disabled"] = _can_packed()
+        with _on_sm70(False):
+            rejected["not SM70"] = _can_packed()
+        for label, accepted in rejected.items():
+            self.assertFalse(accepted, label)
+
+    def test_sm70_cuda_gdn_verify_gate(self):
+        """Target verify admits only FP16 SM70 chain updates and rejects inputs
+        whose layouts or extra modes the kernel does not implement."""
+        with _on_sm70():
+            self.assertTrue(_can_verify())
+            self.assertTrue(
+                _can_verify(
+                    _verify_gdn_inputs(requests=4, steps=2),
+                )
+            )
+            self.assertTrue(
+                _can_verify(
+                    a=_CudaTensor(1, 4, 12),
+                    b=_CudaTensor(1, 4, 12),
+                )
+            )
+            self.assertTrue(
+                _can_verify(
+                    _verify_gdn_inputs(requests=1, steps=1),
+                    cu_seqlens=None,
+                    intermediate_states_buffer=None,
+                    intermediate_state_indices=None,
+                )
+            )
+            rejected = {
+                "kda": _can_verify(is_kda=True),
+                "tree verify": _can_verify(retrieve_parent_token=object()),
+                "lower bound": _can_verify(lower_bound=0.5),
+                "ring write": _can_verify(cache_ring=True),
+                "cute parity": _can_verify(match_cutedsl_decode=True),
+                "missing state": _can_verify(initial_state_source=None),
+                "missing indices": _can_verify(initial_state_indices=None),
+                "fp32 state": _can_verify(
+                    initial_state_source=_CudaTensor(
+                        3, 12, 128, 128, dtype=torch.float32
+                    )
+                ),
+                "state stride": _can_verify(
+                    initial_state_source=_CudaTensor(
+                        3, 12, 128, 128, strides=(12 * 16384, 16384, 1, 128)
+                    )
+                ),
+                "fp32 intermediate": _can_verify(
+                    intermediate_states_buffer=_CudaTensor(
+                        3, 4, 12, 128, 128, dtype=torch.float32
+                    )
+                ),
+                "missing intermediate indices": _can_verify(
+                    intermediate_state_indices=None
+                ),
+                "intermediate shape": _can_verify(
+                    intermediate_states_buffer=_CudaTensor(3, 4, 12, 128, 64)
+                ),
+                "cu length": _can_verify(
+                    cu_seqlens=_CudaTensor(3, dtype=torch.int32)
+                ),
+                "cu dtype": _can_verify(
+                    cu_seqlens=_CudaTensor(2, dtype=torch.float32)
+                ),
+                "a shape": _can_verify(a=_CudaTensor(4, 10)),
+                "q head stride": _can_verify(
+                    q=_CudaTensor(1, 4, 4, 128, strides=(2048, 512, 64, 1))
+                ),
+                "q inner stride": _can_verify(
+                    q=_CudaTensor(1, 4, 4, 128, strides=(2048, 512, 128, 2))
+                ),
+                "unaligned q": _can_verify(q=_CudaTensor(1, 4, 4, 128, offset=2)),
+                "state index dtype": _can_verify(
+                    initial_state_indices=_CudaTensor(1, dtype=torch.int16)
+                ),
+                "intermediate index dtype": _can_verify(
+                    intermediate_state_indices=_CudaTensor(1, dtype=torch.int64)
+                ),
+            }
+            with envs.SGLANG_SM70_CUDA_GDN_DECODE.override(False):
+                rejected["disabled"] = _can_verify()
+        with _on_sm70(False):
+            rejected["not SM70"] = _can_verify()
+        for label, accepted in rejected.items():
+            self.assertFalse(accepted, label)
+
+    def test_sm70_cuda_gdn_wrappers_forward_arguments(self):
+        """The wrappers pass the inferred head config, state layout and
+        target-verify flags through to the JIT module."""
+        calls = []
+
+        class Module:
+            def packed_decode(self, *args):
+                calls.append(("packed", args))
+
+            def verify(self, *args):
+                calls.append(("verify", args))
+
+        batch, h, hv, slots = 2, 4, 12, 2
+        mixed_qkv = torch.empty(batch, 256 * h + 128 * hv, dtype=torch.float16)
+        a = torch.empty(batch, hv, dtype=torch.float16)
+        b = torch.empty_like(a)
+        A_log = torch.empty(hv, dtype=torch.float32)
+        dt_bias = torch.empty(hv, dtype=torch.float32)
+        state = torch.empty(slots, hv, 128, 128, dtype=torch.float16)
+        out = torch.empty(batch, 1, hv, 128, dtype=torch.float16)
+        indices = torch.zeros(batch, dtype=torch.int32)
+        with patch.object(sm70_gdn_decode, "_module", lambda: Module()):
+            packed_out, packed_state = sm70_gdn_decode.packed_decode(
+                mixed_qkv, a, b, A_log, dt_bias, 0.125, state, out, indices, True
+            )
+        self.assertIs(packed_out, out)
+        self.assertIs(packed_state, state)
+        kind, args = calls[0]
+        self.assertEqual(kind, "packed")
+        self.assertIs(args[0], mixed_qkv)
+        self.assertEqual(args[8:], (0.125, h, hv, True))
+
+        tokens = 4
+        q = torch.empty(1, tokens, h, 128, dtype=torch.float16)
+        k = torch.empty_like(q)
+        v = torch.empty(1, tokens, hv, 128, dtype=torch.float16)
+        a2 = torch.empty(tokens, hv, dtype=torch.float16)
+        b2 = torch.empty_like(a2)
+        state2 = torch.empty(slots, hv, 128, 128, dtype=torch.float16)
+        indices2 = torch.zeros(1, dtype=torch.int32)
+        cu = torch.tensor([0, tokens], dtype=torch.int32)
+        inter = torch.empty(slots, tokens, hv, 128, 128, dtype=torch.float16)
+        inter_idx = torch.zeros(1, dtype=torch.int32)
+        with patch.object(sm70_gdn_decode, "_module", lambda: Module()):
+            result = sm70_gdn_decode.verify(
+                A_log,
+                a2,
+                dt_bias,
+                1.0,
+                20.0,
+                q,
+                k,
+                v,
+                b2,
+                state2,
+                indices2,
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens=cu,
+                disable_state_update=True,
+                intermediate_states_buffer=inter,
+                intermediate_state_indices=inter_idx,
+            )
+        kind, args = calls[1]
+        self.assertEqual(kind, "verify")
+        self.assertIs(args[0], q)
+        self.assertIs(args[9], cu)
+        self.assertIs(args[10], inter)
+        self.assertIs(result, args[12])
+        self.assertEqual(tuple(result.shape), tuple(v.shape))
+        self.assertAlmostEqual(args[13], 128**-0.5)
+        self.assertEqual(
+            args[14:], (1.0, 20.0, 1, tokens, h, hv, True, True, True)
+        )
+
+    def test_sm70_cuda_gdn_hooks_short_circuit_triton(self):
+        """Both GDN entry points dispatch to the SM70 kernels when their gate
+        accepts the call, before any Triton launch setup runs."""
+        from sglang.kernels.ops.attention.fla import fused_recurrent
+        from sglang.kernels.ops.attention.linear import (
+            fused_sigmoid_gating_recurrent as recurrent,
+        )
+
+        sentinel = object()
+        packed_args = {}
+        verify_kwargs = {}
+
+        def can_packed(*args):
+            packed_args["args"] = args
+            return True
+
+        def fake_packed(**kwargs):
+            packed_args["kwargs"] = kwargs
+            return sentinel
+
+        batch, h, hv = 1, 4, 12
+        qkv_dim = 256 * h + 128 * hv
+        mixed_qkv = torch.empty(batch, qkv_dim, dtype=torch.float16)
+        a = torch.empty(batch, hv, dtype=torch.float16)
+        b = torch.empty_like(a)
+        A_log = torch.empty(hv, dtype=torch.float32)
+        dt_bias = torch.empty(hv, dtype=torch.float32)
+        state = torch.empty(2, hv, 128, 128, dtype=torch.float16)
+        out = torch.empty(batch, 1, hv, 128, dtype=torch.float16)
+        indices = torch.zeros(batch, dtype=torch.int32)
+        with (
+            patch.object(sm70_gdn_decode, "can_packed_decode", can_packed),
+            patch.object(sm70_gdn_decode, "packed_decode", fake_packed),
+        ):
+            result = fused_recurrent.fused_recurrent_gated_delta_rule_packed_decode(
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                0.125,
+                state,
+                out,
+                indices,
+                use_qk_l2norm_in_kernel=True,
+            )
+        self.assertIs(result, sentinel)
+        self.assertEqual(len(packed_args["args"]), 8)
+        self.assertEqual(packed_args["kwargs"]["scale"], 0.125)
+        self.assertTrue(packed_args["kwargs"]["use_qk_l2norm_in_kernel"])
+
+        seen_verify = {}
+
+        def can_verify(*args, **kwargs):
+            seen_verify["args"] = args
+            seen_verify["kwargs"] = kwargs
+            return True
+
+        def fake_verify(**kwargs):
+            seen_verify["call"] = kwargs
+            return sentinel
+
+        q = torch.empty(1, 2, h, 128, dtype=torch.float16)
+        k = torch.empty_like(q)
+        v = torch.empty(1, 2, hv, 128, dtype=torch.float16)
+        a2 = torch.empty(2, hv, dtype=torch.float16)
+        b2 = torch.empty_like(a2)
+        state2 = torch.empty(2, hv, 128, 128, dtype=torch.float16)
+        indices2 = torch.zeros(1, dtype=torch.int32)
+        cu = torch.tensor([0, 2], dtype=torch.int32)
+        with (
+            patch.object(sm70_gdn_decode, "can_verify", can_verify),
+            patch.object(sm70_gdn_decode, "verify", fake_verify),
+        ):
+            result = recurrent.fused_sigmoid_gating_delta_rule_update(
+                A_log=A_log,
+                a=a2,
+                dt_bias=dt_bias,
+                softplus_beta=1.0,
+                softplus_threshold=20.0,
+                q=q,
+                k=k,
+                v=v,
+                b=b2,
+                initial_state_source=state2,
+                initial_state_indices=indices2,
+                cu_seqlens=cu,
+                disable_state_update=True,
+            )
+        self.assertIs(result, sentinel)
+        self.assertIs(seen_verify["kwargs"]["cu_seqlens"], cu)
+        self.assertIs(seen_verify["call"]["q"], q)
+        self.assertIs(seen_verify["call"]["cu_seqlens"], cu)
 
 
 if __name__ == "__main__":

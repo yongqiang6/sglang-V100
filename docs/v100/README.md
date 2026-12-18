@@ -411,6 +411,12 @@ hooks in upstream's restructured code:
 - Qwen projections (`sm70_qwen_fusions.py`): the shared expert's gate_up with
   SiLU-and-mul, the GDN qkvz + ba projections in one launch at decode, and at
   MTP verify both projections written straight into the split GDN inputs.
+- GDN decode (`kernels/ops/attention/linear/sm70_gdn_decode.py`): one-warp
+  CUDA kernels for packed single-step decode (1 to 8 rows) and MTP target
+  verify (draft chains with per-step FP16 state snapshots), replacing the
+  Triton GDN decode and verify kernels at the exact layouts. Tree verify,
+  masked/ring writes, non-FP16 states and other wide shapes stay on Triton.
+  `SGLANG_SM70_CUDA_GDN_DECODE=0` restores the Triton paths.
 - The PLE gate/value kernel's FP16 branch, which reproduces eager FP16
   rounding, on SM70 only (BF16 code generation is unchanged).
 
@@ -538,6 +544,12 @@ Done without V100 hardware:
   BF16 PTX is identical to before). `test_sm70_decode_fusions.py` pins each
   gate's refusals and the routing of SM70 inject-gate partials. Not run on a
   V100 in this tree.
+- SM70 GDN decode: the 72 packed-decode and verify kernel instantiations build
+  through the JIT loader on the local GPU (no spills) and match the Triton
+  packed-decode and verify kernels to FP16 rounding (`<= 1.3e-4` state/output
+  difference, including strided QKV, FP16/FP32 `A_log`/`dt_bias`, int32/int64
+  indices and negative state slots). Neither the build nor the kernels have
+  run on a V100 in this tree.
 - Step 6: in the Triton interpreter, FP16-state chain verify equals T
   sequential decodes bit for bit (23.6% of outputs differ without the reload),
   and the SM70 BV=8 verify launch equals BV=32

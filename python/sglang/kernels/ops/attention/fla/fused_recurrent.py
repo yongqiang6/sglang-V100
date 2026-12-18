@@ -355,6 +355,24 @@ def fused_recurrent_gated_delta_rule_packed_decode(
             f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}."
         )
 
+    from sglang.kernels.ops.attention.linear import sm70_gdn_decode
+
+    if sm70_gdn_decode.can_packed_decode(
+        mixed_qkv, a, b, A_log, dt_bias, initial_state, out, ssm_state_indices
+    ):
+        return sm70_gdn_decode.packed_decode(
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            initial_state=initial_state,
+            out=out,
+            ssm_state_indices=ssm_state_indices,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+
     BK = triton.next_power_of_2(K)
     if triton.cdiv(K, BK) != 1:
         raise ValueError(

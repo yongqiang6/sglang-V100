@@ -646,6 +646,46 @@ def fused_sigmoid_gating_delta_rule_update(
             "match_cutedsl_decode reproduces an NVIDIA-only kernel and is not "
             "available on ROCm."
         )
+    from sglang.kernels.ops.attention.linear import sm70_gdn_decode
+
+    if sm70_gdn_decode.can_verify(
+        A_log,
+        a,
+        dt_bias,
+        q,
+        k,
+        v,
+        b,
+        initial_state_source,
+        initial_state_indices,
+        intermediate_states_buffer,
+        intermediate_state_indices,
+        is_kda,
+        retrieve_parent_token,
+        cu_seqlens=cu_seqlens,
+        lower_bound=lower_bound,
+        cache_ring=cache_ring,
+        match_cutedsl_decode=match_cutedsl_decode,
+    ):
+        return sm70_gdn_decode.verify(
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            initial_state_source=initial_state_source,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            cu_seqlens=cu_seqlens,
+            disable_state_update=disable_state_update,
+            intermediate_states_buffer=intermediate_states_buffer,
+            intermediate_state_indices=intermediate_state_indices,
+        )
     B, T, H, K, V = *k.shape, v.shape[-1]
     stride_q = q.stride()[1]
     stride_k = k.stride()[1]

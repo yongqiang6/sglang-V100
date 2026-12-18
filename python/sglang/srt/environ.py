@@ -1297,6 +1297,9 @@ class Envs:
     # persistent Triton mix.
     SGLANG_SM70_HC_MIX_MAX_ROWS = EnvInt(64)
     SGLANG_SM70_GDN_PROJ_MAX_ROWS = EnvInt(7)
+    # Native SM70 CUDA GDN packed decode (1..8 rows) and MTP target verify;
+    # other shapes and dtypes keep the Triton kernels.
+    SGLANG_SM70_CUDA_GDN_DECODE = EnvBool(True)
     # Rows per launch of the HC mix row kernels, 7 to 16. Measured on V100 at
     # 4 requests x 4 draft tokens: 8 us per row and mix at 4 rows, 10 at 16.
     SGLANG_SM70_HC_MIX_LAUNCH_ROWS = EnvInt(7)
