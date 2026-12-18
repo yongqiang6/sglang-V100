@@ -9,10 +9,11 @@ Hopper/Blackwell), and SM70 has no FP8 dot product. On SM70:
   gather at 29.5 ms per layer against 3.55 ms dense at the Qwen3.8 TP4 4K shape.
   The indexer still compresses keys but skips the selection.
 - When the context limit fits that threshold, decode reads the paged E5M2 cache
-  densely through the grouped TileLang decoder.
+  densely through the grouped TileLang decoder. FP16 caches stay on the
+  direct-cache path below, which reads only the selected rows.
 - Otherwise, prefill with a single cached prefix and decode/MTP verify, at the
-  exact Qwen3.8 Flash Next TP4 shape over an E5M2 cache, read the selected
-  keys straight from the cache with the SM70 CUDA kernels.
+  exact Qwen3.8 Flash Next TP4 shape over an E5M2 or FP16 cache, read the
+  selected keys straight from the cache with the SM70 CUDA kernels.
 - Any other decode runs the Triton packed-decode kernel in place of
   FlashAttention, as on ROCm.
 """
@@ -127,7 +128,7 @@ def _exact_cache_shape(
         and topk_indices.ndim == 2
         and topk_indices.shape[0] == q.shape[0]
         and topk_indices.shape[1] > 0
-        and k_buffer.dtype == torch.float8_e5m2
+        and k_buffer.dtype in (torch.float8_e5m2, torch.float16)
         and v_buffer.dtype == k_buffer.dtype
         and k_buffer.ndim == 3
         and v_buffer.shape == k_buffer.shape
@@ -215,7 +216,9 @@ def can_use_dense_decode(
     """Whole-context decode for E5M2 caches that fit the dense threshold.
 
     Reading the paged cache once is cheaper than materializing ~2K random
-    selections in FP16 there, and keeps full-attention semantics.
+    selections in FP16 there, and keeps full-attention semantics. FP16 caches
+    are deliberately excluded here and take ``can_use_cache_decode`` instead:
+    the direct-cache kernel reads the selected rows without a dense pool pass.
     """
     limit = _dense_limit()
     return (

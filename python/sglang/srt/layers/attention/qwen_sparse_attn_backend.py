@@ -2120,7 +2120,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         sequence_lens,
         req_pool_indices,
     ) -> Optional[torch.Tensor]:
-        """The SM70 dense and direct-cache decode routes; None elsewhere."""
+        """The SM70 dense (E5M2) and direct-cache (E5M2 or FP16) decode
+        routes; None elsewhere."""
         forward_mode = forward_batch.forward_mode
         page_size = self.token_to_kv_pool.page_size
         if q.shape[0] == sequence_lens.numel() and qsa_sm70.can_use_dense_decode(

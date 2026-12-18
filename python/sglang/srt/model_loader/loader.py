@@ -396,6 +396,23 @@ def _validate_default_loader_extra_config(
         )
 
 
+def _select_checkpoint_weight_shards(source, hf_folder, hf_weights_files):
+    if not source.checkpoint_weight_prefixes:
+        return hf_weights_files
+    from sglang.srt.model_loader.shard_selection import select_checkpoint_shards
+
+    selected = select_checkpoint_shards(
+        hf_weights_files, hf_folder, source.checkpoint_weight_prefixes
+    )
+    logger.info(
+        "Checkpoint prefix selection %s: loading %d of %d shards",
+        source.checkpoint_weight_prefixes,
+        len(selected),
+        len(hf_weights_files),
+    )
+    return selected
+
+
 class DefaultModelLoader(BaseModelLoader):
     """Model loader that can load different file types from disk."""
 
@@ -429,6 +446,9 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: Optional[ModelConfig] = None
         """The model configuration (for checking architecture, etc)."""
 
+        checkpoint_weight_prefixes: Optional[Tuple[str, ...]] = None
+        """Opt-in prefixes consumed by a model that loads a checkpoint subset."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -440,6 +460,9 @@ class DefaultModelLoader(BaseModelLoader):
                     model, "allow_patterns_overrides", None
                 ),
                 model_config=model_config,
+                checkpoint_weight_prefixes=getattr(
+                    model, "checkpoint_weight_prefixes", None
+                ),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -636,6 +659,10 @@ class DefaultModelLoader(BaseModelLoader):
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
                 )
+            if use_safetensors:
+                hf_weights_files = _select_checkpoint_weight_shards(
+                    source, hf_folder, hf_weights_files
+                )
         else:
             hf_folder = resolved_source.hf_folder
             hf_weights_files = list(resolved_source.weight_files)
@@ -809,6 +836,10 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder,
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
+                )
+            if use_safetensors:
+                weight_files = _select_checkpoint_weight_shards(
+                    source, hf_folder, weight_files
                 )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(

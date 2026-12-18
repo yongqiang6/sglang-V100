@@ -30,6 +30,66 @@ def _batch(seq_lens, extend_lens, mode=ForwardMode.EXTEND, original_mode=None):
 
 
 class TestQSASM70Routing(CustomTestCase):
+    def test_sm70_direct_cache_accepts_fp16_and_dense_decode_stays_e5m2(self):
+        """QSA reads E5M2 and FP16 caches directly; dense full-context decode
+        stays on the native E5M2 path and FP16 falls to the direct-cache route."""
+        from sglang.kernels.ops.attention.tilelang_fa_v100 import _decode_cuda
+
+        class FakeTensor:
+            def __init__(self, *shape, dtype=torch.float16):
+                self.shape = torch.Size(shape)
+                self.ndim = len(shape)
+                self.dtype = dtype
+                self.is_cuda = True
+                self.device = torch.device("cuda", 0)
+
+        q = FakeTensor(1, 6, 256)
+        topk = FakeTensor(1, 2048, dtype=torch.int32)
+        e5m2 = (FakeTensor(4, 1, 256, dtype=torch.float8_e5m2),) * 2
+        fp16 = (FakeTensor(4, 1, 256),) * 2
+        decode_like = dict(num_rows=1, decode_like=True)
+        with patch.object(sm70, "is_sm70", lambda device: True):
+            for kv in (e5m2, fp16):
+                with self.subTest(dtype=kv[0].dtype):
+                    self.assertTrue(
+                        sm70.can_use_cache_decode(q, kv[0], kv[1], topk, **decode_like)
+                    )
+            self.assertTrue(
+                sm70.can_use_dense_decode(
+                    q,
+                    *e5m2,
+                    is_decode=True,
+                    max_context_len=4096,
+                    page_size=16,
+                )
+            )
+            self.assertFalse(
+                sm70.can_use_dense_decode(
+                    q,
+                    *fp16,
+                    is_decode=True,
+                    max_context_len=4096,
+                    page_size=16,
+                )
+            )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, req_pool_indices=torch.tensor([0])
+        )
+        with patch.object(sm70, "is_sm70", lambda device: True):
+            self.assertTrue(
+                sm70.can_use_cache_prefill(q, fp16[0], fp16[1], batch, topk)
+            )
+
+        e5 = torch.empty(4, 1, 256, dtype=torch.float8_e5m2)
+        fp = torch.empty(4, 1, 256, dtype=torch.float16)
+        self.assertEqual(_decode_cuda._qsa_cache_view(e5).dtype, torch.uint8)
+        self.assertEqual(_decode_cuda._qsa_cache_view(fp).dtype, torch.float16)
+        self.assertEqual(_decode_cuda._e5m2_cache_view(e5).dtype, torch.uint8)
+        with self.assertRaisesRegex(ValueError, "E5M2 or FP16"):
+            _decode_cuda._qsa_cache_view(torch.empty(4, 1, 256))
+        with self.assertRaisesRegex(ValueError, "requires E5M2"):
+            _decode_cuda._e5m2_cache_view(fp)
+
     def test_dense_prefill_only_without_a_cached_prefix(self):
         """Dense prefill attends over the current chunk's K/V only; with a cached
         prefix, past the length limit or outside plain prefill it must not run,

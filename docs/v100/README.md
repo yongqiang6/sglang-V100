@@ -362,11 +362,15 @@ upstream's QSA code; the routing lives in
   indexer still compresses keys but skips the selection. The fork measured the
   sparse Triton gather at 29.5 ms per layer against 3.55 ms dense (4K tokens,
   TP4). Longer prefills stay sparse (Triton).
-- When `--context-length` fits that threshold, decode reads the paged E5M2
-  cache densely (TileLang grouped decode).
+- When `--context-length` fits that threshold and the cache is E5M2, decode
+  reads the paged cache densely (TileLang grouped decode). FP16 caches stay
+  on the direct-cache route below: `can_use_dense_decode` is E5M2-only.
 - Otherwise prefill with a cached prefix (one request), decode and MTP verify,
   at the exact TP4 shape (6 query heads, 1 KV head, head dim 256) with an E5M2
-  cache, read the selected keys from the cache with the fork's CUDA kernels.
+  or FP16 cache, read the selected keys from the cache with the fork's CUDA
+  kernels: E5M2 is dequantized during the load, FP16 is copied directly.
+  Set `--kv-cache-dtype auto` for FP16 or `fp8_e5m2` for E5M2; an A/B on a V100
+  is still needed to pick the default.
 - Any other decode runs upstream's Triton packed-decode kernel instead of
   FlashAttention, as on ROCm.
 - The indexer runs FP16 (Volta's MMA is FP16-only): `--qsa-indexer-dtype auto`
@@ -383,6 +387,13 @@ upstream's QSA code; the routing lives in
 The deployment command is in the Qwen3.8 Flash Next cookbook page. Upstream
 already initializes the offloaded table on the meta device, so the fork's
 transient-VRAM fix (`qwen4_exp_v100.py`) is not needed.
+
+MTP checkpoint loading selects only the shards needed by the draft model:
+`Qwen4ExpForCausalLMMTP` declares `checkpoint_weight_prefixes = ("mtp.",)` and
+`model_loader/shard_selection.py` keeps the indexed safetensors shards holding
+those weights. Missing indexes fall back to the ordinary loader, while an
+index that names an unavailable shard fails loudly. Target embeddings and the
+LM head are shared by the worker after loading.
 
 Ported from the fork's decode-speed work: the NVFP4 MoE decode kernel and its
 top-10 router (`kernels/ops/moe/sm70_nvfp4_moe_decode.py`; the fork's CUDA
@@ -550,6 +561,14 @@ Done without V100 hardware:
   difference, including strided QKV, FP16/FP32 `A_log`/`dt_bias`, int32/int64
   indices and negative state slots). Neither the build nor the kernels have
   run on a V100 in this tree.
+- QSA FP16/E5M2 cache read: `sm70_longctx_decode.cu` builds through torch's
+  extension loader on the local GPU, and `sm70_cuda_qsa_decode` /
+  `sm70_cuda_qsa_prefill` match a PyTorch reference for both cache dtypes
+  (rtol 0.005, atol 0.001), including FP16 CUDA-graph replay and bit-identical
+  results for E5M2 values stored as FP16. Not run on a V100 in this tree.
+- MTP shard selection: `test_default_model_loader.py` covers index filtering,
+  missing-required-shard failure, `Source` propagation and both the normal and
+  prefetch-resolved weight iterator paths on CPU.
 - Step 6: in the Triton interpreter, FP16-state chain verify equals T
   sequential decodes bit for bit (23.6% of outputs differ without the reload),
   and the SM70 BV=8 verify launch equals BV=32

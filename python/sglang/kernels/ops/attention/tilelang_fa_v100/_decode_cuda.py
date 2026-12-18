@@ -5,7 +5,8 @@ exact Qwen3.8-27B TP4 shape (H6 / Hkv1 / D256, E5M2 byte KV, page size 16).
 The kernel streams each split's K/V from the paged cache exactly once, which
 cuts DRAM traffic versus the TileLang codegen on the same layout. The partial
 output ABI matches ``_decode_partial_kernel`` exactly so downstream code can
-reuse the unchanged TileLang combine kernel.
+reuse the unchanged TileLang combine kernel. QSA reads from selected cache rows
+also support FP16 caches (which halve the dequant work, at twice the bytes).
 
 Gated by ``SGLANG_V100_DECODE_CUDA=1``; falls back to TileLang otherwise.
 """
@@ -90,6 +91,22 @@ def _load_sm70_cuda_decode_ops():
     return _EXT
 
 
+def _e5m2_cache_view(cache):
+    if cache.dtype != torch.float8_e5m2:
+        raise ValueError(
+            f"SM70 CUDA dense decode partial requires E5M2 KV, got {cache.dtype}"
+        )
+    return cache.view(torch.uint8).contiguous()
+
+
+def _qsa_cache_view(cache):
+    if cache.dtype == torch.float8_e5m2:
+        return cache.view(torch.uint8).contiguous()
+    if cache.dtype == torch.float16:
+        return cache.contiguous()
+    raise ValueError(f"SM70 QSA requires E5M2 or FP16 KV, got {cache.dtype}")
+
+
 def sm70_cuda_decode_partial(
     q,
     k_cache,
@@ -117,8 +134,8 @@ def sm70_cuda_decode_partial(
     )
     ext.sm70_longctx_decode(
         q.contiguous(),
-        k_cache.view(torch.uint8).contiguous(),
-        v_cache.view(torch.uint8).contiguous(),
+        _e5m2_cache_view(k_cache),
+        _e5m2_cache_view(v_cache),
         page_table.to(dtype=torch.int32).contiguous(),
         seq_lens.to(dtype=torch.int32).contiguous(),
         int(max_splits),
@@ -142,15 +159,15 @@ def sm70_cuda_qsa_prefill(
     seq_lens,
     softmax_scale,
 ):
-    """Run exact-shape QSA chunk-prefill directly from the E5M2 cache."""
+    """Run exact-shape QSA chunk-prefill directly from E5M2 or FP16 KV."""
     ext = _load_sm70_cuda_decode_ops()
     if ext is None:
         raise RuntimeError("SM70 CUDA QSA prefill extension is unavailable.")
     output = torch.empty_like(q)
     ext.sm70_qsa_prefill(
         q.contiguous(),
-        k_cache.view(torch.uint8).contiguous(),
-        v_cache.view(torch.uint8).contiguous(),
+        _qsa_cache_view(k_cache),
+        _qsa_cache_view(v_cache),
         req_to_token.to(dtype=torch.int32).contiguous(),
         req_indices.to(dtype=torch.int32).contiguous(),
         indices.to(dtype=torch.int32).contiguous(),
@@ -171,7 +188,7 @@ def sm70_cuda_qsa_decode(
     seq_lens,
     softmax_scale,
 ):
-    """Run QSA split-KV decode directly from selected E5M2 cache rows."""
+    """Run QSA split-KV decode directly from selected E5M2 or FP16 rows."""
     ext = _load_sm70_cuda_decode_ops()
     if ext is None:
         raise RuntimeError("SM70 CUDA QSA decode extension is unavailable.")
@@ -187,8 +204,8 @@ def sm70_cuda_qsa_decode(
     indices = indices.to(dtype=torch.int32).contiguous()
     ext.sm70_qsa_decode(
         q.contiguous(),
-        k_cache.view(torch.uint8).contiguous(),
-        v_cache.view(torch.uint8).contiguous(),
+        _qsa_cache_view(k_cache),
+        _qsa_cache_view(v_cache),
         req_to_token.to(dtype=torch.int32).contiguous(),
         req_indices.to(dtype=torch.int32).contiguous(),
         indices,
