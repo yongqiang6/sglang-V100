@@ -413,7 +413,12 @@ upstream's QSA code; the routing lives in
   down/up and a dequantize-plus-cuBLAS fallback above 64 rows; the DFlash2
   draft candidate selector can build a quantized copy of the local target
   `lm_head` shard for rows up to 64 (target verification stays FP16). The
-  extension builds under `SGLANG_SM70_W8A16_BUILD_DIR`. Fork measurements on
+  extension builds under `SGLANG_SM70_W8A16_BUILD_DIR`.
+  `SGLANG_SM70_W8A16_HMMA_MIN_M` (default 5) is the lowest row count routed to
+  the HMMA kernels instead of GEMV/HC-small; set it to 4 to send a single
+  request's MTP verify rows through HMMA for A/B measurement. HMMA launches of
+  up to eight rows use one m-block (8 rows) instead of two (16 rows), halving
+  the padded tensor-core work for 5..8 rows. Fork measurements on
   4x V100 32 GB at TP4: ~1.22 GB/GPU freed, C16 +8%, Code-Edit C4 +12.3%;
   V100 accuracy, acceptance and speed still need an A/B here.
 
@@ -693,8 +698,13 @@ Done without V100 hardware:
   of the FP16 matmul. `test_sm70_w8a16_dense.py` covers the allowlist/deny
   gates, quantization math, wrapper/kernel dispatch, HC and UnquantizedLinear
   hooks, loader post-load hook, and DFlash2 W8A16 draft head selection on CPU.
-  Not run on a V100 in this tree, and accuracy/hash/accept-length gates with
-  `SGLANG_SM70_W8A16_DENSE=1` are still open.
+  The HMMA minimum-row switch and the one-m-block launches for up to eight rows
+  were checked on the local GPU against the dequantized-weight reference for
+  M=1..8 across the GEMV/HMMA/HC bands (including forcing M=1..4 through HMMA
+  and CUDA graph replay); small-K and small-N GEMV dispatch now handle M=5..8
+  instead of truncating to four rows. Not run on a V100 in this tree, and
+  accuracy/hash/accept-length gates with `SGLANG_SM70_W8A16_DENSE=1` are
+  still open.
 - Rank 9/10 PLE bundle: on the local GPU the capped/masked PLE pinned gather
   matches the torch gather (including exact FP8-to-FP16 decoding), the FP16
   gate-reduce fusion matches eager FP16 output bit for bit across 7.1M elements

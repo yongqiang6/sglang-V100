@@ -953,11 +953,13 @@ torch::Tensor w8a16_gemv(torch::Tensor x,
     int blocks = (N + 15) / 16;
     if (M == 1) w8a16_gemv_smallk_kernel<1><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
     else if (M == 2) w8a16_gemv_smallk_kernel<2><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
-    else w8a16_gemv_smallk_kernel<4><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
+    else if (M <= 4) w8a16_gemv_smallk_kernel<4><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
+    else w8a16_gemv_smallk_kernel<8><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
   } else if (N < 512 && K >= 2048) {
     if (M == 1) w8a16_gemv_splitk_kernel<1><<<N, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
     else if (M == 2) w8a16_gemv_splitk_kernel<2><<<N, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
-    else w8a16_gemv_splitk_kernel<4><<<N, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
+    else if (M <= 4) w8a16_gemv_splitk_kernel<4><<<N, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
+    else w8a16_gemv_splitk_kernel<8><<<N, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
   } else {
     int blocks = (N + 3) / 4;
     if (M == 1) w8a16_gemv_kernel<1><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
@@ -1008,7 +1010,8 @@ torch::Tensor w8a16_hmma(torch::Tensor x,
 
   if (epilogue == 1) {
     // HC down: N=320, K=10240 or 12800 (always K % 64 == 0)
-    if (M <= 16) launch_hmma<2, 1, 4, 64, 16, 1>(x_ptr, w_ptr, s_ptr, nullptr, o_ptr, p_ptr, c_ptr, M, N, K, extra_scale, stream);
+    if (M <= 8) launch_hmma<1, 1, 4, 64, 16, 1>(x_ptr, w_ptr, s_ptr, nullptr, o_ptr, p_ptr, c_ptr, M, N, K, extra_scale, stream);
+    else if (M <= 16) launch_hmma<2, 1, 4, 64, 16, 1>(x_ptr, w_ptr, s_ptr, nullptr, o_ptr, p_ptr, c_ptr, M, N, K, extra_scale, stream);
     else if (M <= 32) launch_hmma<2, 1, 4, 64, 16, 1>(x_ptr, w_ptr, s_ptr, nullptr, o_ptr, p_ptr, c_ptr, M, N, K, extra_scale, stream);
     else launch_hmma<4, 1, 4, 64, 8, 1>(x_ptr, w_ptr, s_ptr, nullptr, o_ptr, p_ptr, c_ptr, M, N, K, extra_scale, stream);
     return out;
@@ -1017,20 +1020,24 @@ torch::Tensor w8a16_hmma(torch::Tensor x,
   // General linear (epilogue == 0)
   if (!k64) {
     // K % 32 == 0 (e.g. shared_expert down K=160)
-    if (M <= 16) launch_hmma<2, 1, 2, 32, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    if (M <= 8) launch_hmma<1, 1, 2, 32, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    else if (M <= 16) launch_hmma<2, 1, 2, 32, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else if (M <= 32) launch_hmma<4, 1, 2, 32, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else launch_hmma<4, 1, 2, 32, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
   } else if (K <= 512) {
     // Short K (e.g. HC up K=320, shared_expert down TP2 K=320): no split-K needed
-    if (M <= 16) launch_hmma<2, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    if (M <= 8) launch_hmma<1, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    else if (M <= 16) launch_hmma<2, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else launch_hmma<4, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
   } else if (N <= 640) {
     // Small N, medium/large K (e.g. shared_expert gate_up [320/640, 2560])
-    if (M <= 32) launch_hmma<2, 1, 4, 64, 8, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    if (M <= 8) launch_hmma<1, 1, 4, 64, 8, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    else if (M <= 32) launch_hmma<2, 1, 4, 64, 8, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else launch_hmma<4, 1, 4, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
   } else if (N <= 2560) {
     // Medium N (e.g. GDN/QSA out_proj [2560, 1536/3072])
-    if (M <= 16) launch_hmma<2, 1, 4, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    if (M <= 8) launch_hmma<1, 1, 4, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    else if (M <= 16) launch_hmma<2, 1, 4, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else if (M <= 32) launch_hmma<2, 2, 2, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else launch_hmma<4, 2, 2, 64, 2, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
   } else if (N >= 16384) {
@@ -1048,7 +1055,8 @@ torch::Tensor w8a16_hmma(torch::Tensor x,
     else launch_hmma<8, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
   } else {
     // Large N (e.g. GDN qkvz [4096/8192, 2560], QSA qkv [3584/7168, 2560])
-    if (M <= 16) launch_hmma<2, 2, 2, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    if (M <= 8) launch_hmma<1, 2, 2, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    else if (M <= 16) launch_hmma<2, 2, 2, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else if (M <= 32) launch_hmma<4, 2, 2, 64, 2, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else launch_hmma<4, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
   }

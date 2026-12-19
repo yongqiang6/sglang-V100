@@ -177,11 +177,17 @@ def w8a16_linear(
         return out.view(*orig_shape[:-1], n)
     if bias is not None and not bias.is_contiguous():
         bias = bias.contiguous()
-    if m <= 4 or (m == 5 and n >= 8192):
-        out = ext.w8a16_gemv(x_2d, w_u8, scales, bias)
-    elif m <= 64 and x_2d.data_ptr() % 16 == 0 and w_u8.data_ptr() % 16 == 0:
+    hmma_ok = (
+        m >= envs.SGLANG_SM70_W8A16_HMMA_MIN_M.get()
+        and m <= 64
+        and x_2d.data_ptr() % 16 == 0
+        and w_u8.data_ptr() % 16 == 0
+    )
+    if hmma_ok and not (m == 5 and n >= 8192):
         partials, counters = _get_workspace(x_2d.device)
         out = ext.w8a16_hmma(x_2d, w_u8, scales, bias, partials, counters, 0, 1.0)
+    elif m <= 4 or (m == 5 and n >= 8192):
+        out = ext.w8a16_gemv(x_2d, w_u8, scales, bias)
     else:
         w_f16 = ext.dequant_u8(w_u8, scales)
         out = F.linear(x_2d, w_f16, bias)
@@ -204,7 +210,14 @@ def w8a16_hc_mix(
     m = x_2d.shape[0]
     if m == 0:
         return torch.empty((0, hidden_size), dtype=x_norm.dtype, device=x_norm.device)
-    if m <= 4 and w_down_u8.shape[0] <= 512:
+    if (
+        m <= 4
+        and w_down_u8.shape[0] <= 512
+        and (
+            m < envs.SGLANG_SM70_W8A16_HMMA_MIN_M.get()
+            or x_2d.data_ptr() % 16 != 0
+        )
+    ):
         return ext.w8a16_hc_mix_small(
             x_2d, w_down_u8, s_down, w_up_u8, s_up, hc_count, hidden_size
         )

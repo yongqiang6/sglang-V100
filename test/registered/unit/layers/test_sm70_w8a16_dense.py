@@ -175,9 +175,31 @@ class TestSm70W8A16Dense(CustomTestCase):
             self.assertEqual(calls[-1][0], "gemv")
 
             calls.clear()
+            x4 = torch.zeros(4, 64, dtype=torch.float16)
+            w8.w8a16_linear(x4, w_u8, scales)
+            self.assertEqual(calls[-1][0], "gemv")
+
+            calls.clear()
             x5 = torch.zeros(5, 64, dtype=torch.float16)
             w_big = torch.empty(8192, 64, dtype=torch.uint8)
             s_big = torch.ones(8192, dtype=torch.float16)
+            with envs.SGLANG_SM70_W8A16_HMMA_MIN_M.override(4):
+                w8.w8a16_linear(x4, w_u8, scales)
+                self.assertEqual(calls[-1][0], "hmma")
+                calls.clear()
+                w8.w8a16_linear(x, w_u8, scales)
+                self.assertEqual(calls[-1][0], "gemv")
+                calls.clear()
+                w8.w8a16_linear(x5, w_big, s_big)
+                self.assertEqual(calls[-1][0], "gemv")
+                calls.clear()
+                misaligned = torch.zeros(4 * 64 + 1, dtype=torch.float16)[1:].view(
+                    4, 64
+                )
+                w8.w8a16_linear(misaligned, w_u8, scales)
+                self.assertEqual(calls[-1][0], "gemv")
+
+            calls.clear()
             w8.w8a16_linear(x5, w_big, s_big)
             self.assertEqual(calls[-1][0], "gemv")
 
@@ -239,6 +261,18 @@ class TestSm70W8A16Dense(CustomTestCase):
             out = w8.w8a16_hc_mix(x, wd, s, wu, s, 2, 4)
             self.assertEqual(calls[-1][0], "small")
             self.assertEqual(tuple(out.shape), (2, 4))
+
+            calls.clear()
+            x4 = torch.zeros(4, 8, dtype=torch.float16)
+            w8.w8a16_hc_mix(x4, wd, s, wu, s, 2, 4)
+            self.assertEqual(calls[-1][0], "small")
+
+            calls.clear()
+            with envs.SGLANG_SM70_W8A16_HMMA_MIN_M.override(4):
+                w8.w8a16_hc_mix(x4, wd, s, wu, s, 2, 4)
+                self.assertEqual(
+                    [c[0] for c in calls], ["hmma", "hmma", "epilogue"]
+                )
 
             calls.clear()
             x5 = torch.zeros(5, 8, dtype=torch.float16)

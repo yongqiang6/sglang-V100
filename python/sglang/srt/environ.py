@@ -1291,6 +1291,10 @@ class Envs:
     # Online symmetric per-row INT8 (uint8) quantization of qualifying FP16
     # dense and hyper-connection weights on V100, run by native W8A16 kernels.
     SGLANG_SM70_W8A16_DENSE = EnvBool(False)
+    # Lowest row count (up to 64) routed to the W8A16 HMMA kernels instead of
+    # the GEMV/HC-small paths. 5 preserves the fork dispatch; 4 sends a
+    # single request's MTP verify rows through HMMA for A/B measurement.
+    SGLANG_SM70_W8A16_HMMA_MIN_M = EnvInt(5)
     # Build directory for the SM70 W8A16 dense extension.
     SGLANG_SM70_W8A16_BUILD_DIR = EnvStr("/tmp/sglang_sm70_w8a16_dense")
     # SM70 Qwen3.8 decode fusions: HC mix and inject gates, GDN and shared-expert
