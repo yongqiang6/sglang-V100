@@ -497,6 +497,16 @@ hooks in upstream's restructured code:
   global id) pair, then picks the lowest id on ties. This port uses the
   existing TP all-gather exchange; the fork's NVLink P2P variant is not
   available in this tree.
+- Greedy prompt lookup (`speculative/prompt_lookup.py`, opt-in with
+  `SGLANG_SM70_PROMPT_LOOKUP=1`, off by default): for native Qwen MTP-3/4 on
+  SM70 with one greedy single request (`--max-running-requests 1`, top-k one,
+  no adaptive speculation or rejection sampling, `pp_size=1`, no grammar or
+  multimodal input), an eight-token suffix match against the request's prompt
+  n-grams proposes the next three tokens instead of running the draft chain.
+  The target verifier, state commit and draft extend are unchanged; CPU
+  history advances from verified GPU outputs through a pinned async copy. A
+  request can opt out with sampling `custom_params={"prompt_lookup": false}`.
+  Any other batch falls back to the ordinary MTP draft path.
 - The PLE gate/value kernel's FP16 branch, which reproduces eager FP16
   rounding, on SM70 only (BF16 code generation is unchanged).
 
@@ -705,6 +715,11 @@ Done without V100 hardware:
   instead of truncating to four rows. Not run on a V100 in this tree, and
   accuracy/hash/accept-length gates with `SGLANG_SM70_W8A16_DENSE=1` are
   still open.
+- Greedy prompt lookup: the ported `GreedyPromptLookup` / `PromptSuffixIndex`
+  unit tests pass on CPU, including suffix-history updates from verified
+  outputs, unsupported-batch fallback, per-request opt-out and the draft-path
+  bypass of the CUDA draft graph; the async pinned-history case passes on the
+  local GPU. Not yet measured on a V100 for accept length or throughput.
 - Rank 9/10 PLE bundle: on the local GPU the capped/masked PLE pinned gather
   matches the torch gather (including exact FP8-to-FP16 decoding), the FP16
   gate-reduce fusion matches eager FP16 output bit for bit across 7.1M elements

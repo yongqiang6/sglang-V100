@@ -1,7 +1,7 @@
 import contextlib
 import logging
 import time
-from typing import Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 
@@ -167,12 +167,17 @@ def _qsa_index_share_requested(hf_config) -> bool:
     )
 
 
+if TYPE_CHECKING:
+    from sglang.srt.speculative.prompt_lookup import GreedyPromptLookup
+
+
 class EagleDraftWorker(EagleDraftWorkerBase):
     # SGLang's side of the megakernel's EAGLE entries when it offers one
     # (init_attention_backends sets it); a class default, since unit-test harnesses
     # build workers without __init__.
     megakernel: Optional[eagle_megakernel.EagleMegakernel] = None
     sm70_draft_top1_spec: Optional[tuple[int, int]] = None
+    prompt_lookup: Optional["GreedyPromptLookup"] = None
 
     def __init__(
         self,
@@ -690,10 +695,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and draft_input.dsa_topk_indices is None
         ):
             can_run_decode_cuda_graph = False
+        lookup_tokens = (
+            self.prompt_lookup.draft(batch, draft_input.bonus_tokens)
+            if self.prompt_lookup is not None
+            else None
+        )
         if (
             self.megakernel is not None
             and can_run_decode_cuda_graph
             and not forward_batch.forward_mode.is_idle()
+            and lookup_tokens is None
         ):
             self.megakernel.begin_draft_round(
                 runner=self.cuda_graph_runner, batch=batch, draft_input=draft_input
@@ -711,7 +722,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         with canary_outside_ctx:
             # Run draft
-            if can_run_decode_cuda_graph:
+            if lookup_tokens is not None:
+                # Top-k one is a linear chain; retain the usual tree builder
+                # and all target verification/state-commit paths below.
+                parent_list = self._topk1_parents_prealloc[:1]
+                top_scores_index = self._topk1_score_indices_prealloc[:1]
+                draft_tokens = lookup_tokens
+                draft_probs = None
+            elif can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.cuda_graph_runner.execute(forward_batch)
                 )
@@ -1014,6 +1032,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """
         if self.megakernel is not None:
             self.megakernel.note_draft_extend()
+        if self.prompt_lookup is not None:
+            self.prompt_lookup.reset()
         # Construct input_ids
         if not batch.forward_mode.is_idle():
             # Chunked-prefill-aware tail tokens (see PR #26329).
@@ -1369,6 +1389,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     # harnesses construct workers without __init__.
     _post_verify_graphs: Optional[EaglePostVerifyGraphs] = None
     _simulated_acc_len_rng: Optional[torch.Generator] = None
+    prompt_lookup: Optional["GreedyPromptLookup"] = None
 
     @property
     def draft_parallel_layout(self):
@@ -1417,6 +1438,34 @@ class EAGLEWorkerV2(BaseSpecWorker):
             if self._hosts_draft
             else None
         )
+
+        self.prompt_lookup = None
+        if envs.SGLANG_SM70_PROMPT_LOOKUP.get():
+            if not (
+                self.device == "cuda"
+                and torch.cuda.get_device_capability() == (7, 0)
+                and self._draft_worker is not None
+                and self._draft_worker.draft_runner.model_config.hf_config.architectures
+                == ["Qwen4ExpForCausalLMMTP"]
+                and self.topk == 1
+                and self.speculative_num_steps == 3
+                and self.speculative_num_draft_tokens == 4
+                and get_schedule().max_running_requests == 1
+                and not get_spec().speculative_adaptive
+                and not get_spec().speculative_use_rejection_sampling
+                and get_parallel().pp_size == 1
+            ):
+                raise ValueError(
+                    "SM70 prompt lookup requires Qwen MTP-3/4, top-k one, "
+                    "max-running-requests=1, no adaptive speculation or rejection "
+                    "sampling, and pp_size=1"
+                )
+            from sglang.srt.speculative.prompt_lookup import GreedyPromptLookup
+
+            self.prompt_lookup = GreedyPromptLookup(
+                self.speculative_num_steps, self.device
+            )
+            self._draft_worker.prompt_lookup = self.prompt_lookup
 
         # Adaptive speculative
         self.adaptive_controller: Optional[AdaptiveController] = None
@@ -2086,7 +2135,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         max_top_k = compact_verify_max_top_k(batch)
-        return run_eagle_verify(
+        result = run_eagle_verify(
             batch,
             pp_proxy_tensors=pp_proxy_tensors,
             target_worker=self.target_worker,
@@ -2105,3 +2154,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
             simulated_acc_len_rng=self._simulated_acc_len_rng,
             sparse_bonus_argmax=max_top_k is not None,
         )
+        if (
+            self.prompt_lookup is not None
+            and not batch.forward_mode.is_idle()
+            and isinstance(result.next_token_ids, torch.Tensor)
+            and isinstance(result.accept_lens, torch.Tensor)
+            and isinstance(result.accept_index, torch.Tensor)
+        ):
+            self.prompt_lookup.observe(
+                batch,
+                result.next_token_ids[result.accept_index],
+                result.accept_lens,
+            )
+        return result

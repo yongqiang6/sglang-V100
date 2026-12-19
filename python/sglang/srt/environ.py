@@ -1316,6 +1316,10 @@ class Envs:
     SGLANG_SM70_GDN_REPLAY_SSM = EnvBool(True)
     # Exchange only each TP shard's top-1 draft token for native Qwen4 MTP.
     SGLANG_SM70_MTP_LOCAL_TOP1 = EnvBool(False)
+    # Greedy prompt-lookup draft proposals for single-request Qwen MTP-3/4
+    # (top-k one, max-running-requests one, no adaptive speculation or rejection
+    # sampling). Off keeps the model's MTP draft chain.
+    SGLANG_SM70_PROMPT_LOOKUP = EnvBool(False)
     # Rows per launch of the HC mix row kernels, 7 to 16. Measured on V100 at
     # 4 requests x 4 draft tokens: 8 us per row and mix at 4 rows, 10 at 16.
     SGLANG_SM70_HC_MIX_LAUNCH_ROWS = EnvInt(7)
