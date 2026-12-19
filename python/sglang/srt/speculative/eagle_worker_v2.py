@@ -675,6 +675,36 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"avail mem={after_mem:.2f} GB.",
             )
 
+    def _topk1_chain_tensors(self, bs: int):
+        if bs <= self._topk1_parents_prealloc.shape[0]:
+            return (
+                self._topk1_parents_prealloc[:bs],
+                self._topk1_score_indices_prealloc[:bs],
+            )
+        parent_list = torch.arange(
+            -1,
+            self.speculative_num_steps - 1,
+            dtype=torch.int64,
+            device=self.device,
+        ).repeat(bs, 1)
+        top_scores_index = torch.arange(
+            self.speculative_num_steps,
+            dtype=torch.int64,
+            device=self.device,
+        ).repeat(bs, 1)
+        return parent_list, top_scores_index
+
+    def _override_lookup_rows(self, draft_tokens, proposals):
+        rows = [row for row, proposal in enumerate(proposals) if proposal is not None]
+        lookup = torch.tensor(
+            [proposals[row] for row in rows],
+            dtype=draft_tokens.dtype,
+            device=draft_tokens.device,
+        )
+        override = draft_tokens.clone()
+        override[rows] = lookup
+        return override
+
     def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
         draft_input: EagleDraftInput = batch.spec_info
         forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
@@ -695,16 +725,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and draft_input.dsa_topk_indices is None
         ):
             can_run_decode_cuda_graph = False
-        lookup_tokens = (
+        lookup_proposals = (
             self.prompt_lookup.draft(batch, draft_input.bonus_tokens)
             if self.prompt_lookup is not None
             else None
+        )
+        lookup_all = lookup_proposals is not None and all(
+            proposal is not None for proposal in lookup_proposals
         )
         if (
             self.megakernel is not None
             and can_run_decode_cuda_graph
             and not forward_batch.forward_mode.is_idle()
-            and lookup_tokens is None
+            and not lookup_all
         ):
             self.megakernel.begin_draft_round(
                 runner=self.cuda_graph_runner, batch=batch, draft_input=draft_input
@@ -722,12 +755,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         with canary_outside_ctx:
             # Run draft
-            if lookup_tokens is not None:
+            if lookup_all:
                 # Top-k one is a linear chain; retain the usual tree builder
                 # and all target verification/state-commit paths below.
-                parent_list = self._topk1_parents_prealloc[:1]
-                top_scores_index = self._topk1_score_indices_prealloc[:1]
-                draft_tokens = lookup_tokens
+                parent_list, top_scores_index = self._topk1_chain_tensors(
+                    len(lookup_proposals)
+                )
+                draft_tokens = torch.tensor(
+                    lookup_proposals,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
                 draft_probs = None
             elif can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
@@ -751,6 +789,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.mark_forward_metadata_ready()
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.draft_forward(forward_batch)
+                )
+            if not lookup_all and lookup_proposals is not None:
+                draft_tokens = self._override_lookup_rows(
+                    draft_tokens, lookup_proposals
                 )
 
         verify_input = build_eagle_verify_input(
@@ -1033,7 +1075,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if self.megakernel is not None:
             self.megakernel.note_draft_extend()
         if self.prompt_lookup is not None:
-            self.prompt_lookup.reset()
+            self.prompt_lookup.discard(batch.reqs)
         # Construct input_ids
         if not batch.forward_mode.is_idle():
             # Chunked-prefill-aware tail tokens (see PR #26329).
@@ -1450,15 +1492,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 and self.topk == 1
                 and self.speculative_num_steps == 3
                 and self.speculative_num_draft_tokens == 4
-                and get_schedule().max_running_requests == 1
                 and not get_spec().speculative_adaptive
                 and not get_spec().speculative_use_rejection_sampling
                 and get_parallel().pp_size == 1
             ):
                 raise ValueError(
                     "SM70 prompt lookup requires Qwen MTP-3/4, top-k one, "
-                    "max-running-requests=1, no adaptive speculation or rejection "
-                    "sampling, and pp_size=1"
+                    "no adaptive speculation or rejection sampling, and pp_size=1"
                 )
             from sglang.srt.speculative.prompt_lookup import GreedyPromptLookup
 

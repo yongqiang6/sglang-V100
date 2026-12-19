@@ -499,14 +499,17 @@ hooks in upstream's restructured code:
   available in this tree.
 - Greedy prompt lookup (`speculative/prompt_lookup.py`, opt-in with
   `SGLANG_SM70_PROMPT_LOOKUP=1`, off by default): for native Qwen MTP-3/4 on
-  SM70 with one greedy single request (`--max-running-requests 1`, top-k one,
-  no adaptive speculation or rejection sampling, `pp_size=1`, no grammar or
-  multimodal input), an eight-token suffix match against the request's prompt
-  n-grams proposes the next three tokens instead of running the draft chain.
-  The target verifier, state commit and draft extend are unchanged; CPU
-  history advances from verified GPU outputs through a pinned async copy. A
-  request can opt out with sampling `custom_params={"prompt_lookup": false}`.
-  Any other batch falls back to the ordinary MTP draft path.
+  SM70 with top-k one, no adaptive speculation or rejection sampling and
+  `pp_size=1`, each greedy request in a decode batch keeps its own eight-token
+  suffix index over the prompt n-grams. If every row's suffix matches, the
+  three-token lookup proposals replace the whole MTP draft chain and skip its
+  CUDA graph; if only some rows hit, the MTP draft still runs for the batch and
+  the hitting rows' draft tokens are overridden. Grammar batches fall back to
+  ordinary MTP, and multimodal requests or requests with sampling
+  `custom_params={"prompt_lookup": false}` are excluded per row. The target
+  verifier, state commit and draft extend are unchanged; CPU history advances
+  from verified GPU outputs through one pinned async copy per batch, and
+  prefill discards only the prefilled requests' state.
 - The PLE gate/value kernel's FP16 branch, which reproduces eager FP16
   rounding, on SM70 only (BF16 code generation is unchanged).
 
@@ -717,9 +720,10 @@ Done without V100 hardware:
   still open.
 - Greedy prompt lookup: the ported `GreedyPromptLookup` / `PromptSuffixIndex`
   unit tests pass on CPU, including suffix-history updates from verified
-  outputs, unsupported-batch fallback, per-request opt-out and the draft-path
-  bypass of the CUDA draft graph; the async pinned-history case passes on the
-  local GPU. Not yet measured on a V100 for accept length or throughput.
+  outputs, per-row proposals and opt-out in multi-request batches, unsupported
+  batch fallback, and the all-hit bypass / partial override of the draft path;
+  the async pinned-history case passes on the local GPU. Not yet measured on a
+  V100 for accept length or throughput.
 - Rank 9/10 PLE bundle: on the local GPU the capped/masked PLE pinned gather
   matches the torch gather (including exact FP8-to-FP16 decoding), the FP16
   gate-reduce fusion matches eager FP16 output bit for bit across 7.1M elements
