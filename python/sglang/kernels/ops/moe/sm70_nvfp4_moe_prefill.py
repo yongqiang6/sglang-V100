@@ -41,7 +41,7 @@ def _load_extension():
                 "-O3",
                 "--use_fast_math",
                 "-arch=sm_70",
-                "-std=c++17",
+                "-std=c++20",
             ],
             verbose=False,
         )
