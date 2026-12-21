@@ -268,6 +268,46 @@ class TestV100Backport52996CPU(CustomTestCase):
             )
             self.assertEqual(args[-4].dtype, torch.float16)
 
+    def test_qwen4_full_down_uses_one_fused_store_and_one_reduction(self):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.layers.moe import qwen4_ring4
+
+        hidden, *weights, ids, scores = self._nvfp4_inputs(17)
+        comm = MagicMock()
+        shared = torch.empty_like(hidden)
+        with (
+            envs.SGLANG_V100_MOE_DOWN_RING4_OVERLAP.override(False),
+            envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED.override(False),
+            patch.object(torch.cuda, "current_stream") as current,
+            patch.object(torch.cuda, "stream"),
+            patch.object(torch.Tensor, "record_stream"),
+            patch.object(qwen4_ring4, "shared_gate_values") as gate,
+            patch.object(sm70, "_load_ops") as load,
+        ):
+            out = qwen4_ring4.down_ring4(
+                hidden, weights, ids, scores, shared, hidden[0], comm, full_batch=True
+            )
+            current.return_value.wait_stream.assert_called_once_with(comm.down_stream)
+            native = load.return_value
+            native.gate_only.assert_called_once()
+            native.down_rows.assert_not_called()
+            native.down_rows_shared.assert_called_once()
+            args = native.down_rows_shared.call_args.args
+            self.assertEqual(args[0].shape[0], 17)
+            self.assertIs(args[-2], shared)
+            self.assertIs(args[-1], gate.return_value)
+            comm.custom_all_reduce.assert_called_once_with(args[-3])
+            self.assertIs(out, comm.custom_all_reduce.return_value)
+
+            comm.custom_all_reduce.reset_mock()
+            self.assertIsNone(
+                qwen4_ring4.down_ring4(
+                    hidden, weights, ids, scores, None, None, comm, full_batch=True
+                )
+            )
+            comm.custom_all_reduce.assert_not_called()
+
     def test_qwen4_down_overlap_completes_ffn_once(self):
         from unittest.mock import MagicMock
 

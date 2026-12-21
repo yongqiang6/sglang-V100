@@ -63,6 +63,7 @@ class Ring4AllReduce:
         self.tuned = {}
         self.optimize_sync = envs.SGLANG_RING4_OPT_SYNC.get()
         self.tagged_packets = envs.SGLANG_RING4_USE_TAGGED_PACKETS.get()
+        self.full_down = envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED_FULL.get()
         self.overlap_down = envs.SGLANG_V100_MOE_DOWN_RING4_OVERLAP.get()
         self.order = tuple(int(rank) for rank in envs.SGLANG_RING4_ORDER.get())
         self.first_peer, self.second_peer = ring4_partners(self.rank, self.order)
@@ -91,13 +92,14 @@ class Ring4AllReduce:
             self.tagged_packets,
             self.workspace_regions,
             self.overlap_down,
+            self.full_down,
             self.autotune,
             self.bidirectional,
             use_hc_pair,
         )
         # Diverging between one full and two split calls would desynchronize
         # peer counters even when every message fits in the same workspace.
-        if self.overlap_down:
+        if self.overlap_down or self.full_down:
             config += (
                 envs.SGLANG_V100_NVFP4_MOE_DECODE.get(),
                 envs.SGLANG_V100_NVFP4_MOE_DECODE_MAX_TOKENS.get(),
@@ -159,7 +161,9 @@ class Ring4AllReduce:
             )
             logger.info("HC pair IPC enabled: rank=%d peer=%d", self.rank, self.first_peer)
         self.down_stream = (
-            torch.cuda.Stream(device=self.device) if self.overlap_down else None
+            torch.cuda.Stream(device=self.device)
+            if self.overlap_down or self.full_down
+            else None
         )
         self.disabled = False
         self.original_disabled = False

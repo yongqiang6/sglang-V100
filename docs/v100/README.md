@@ -601,6 +601,37 @@ decode work ran Qwen3.8 Flash Next at about 38 tok/s with MTP (accept length
 server was reported at about 65 tok/s single-stream (MTP 3 steps / 4 draft
 tokens, `NCCL_P2P_LEVEL=NVL`, so NCCL all-reduces went through host memory).
 
+### Full-batch MoE Down with gated shared expert (experimental)
+
+For Qwen4 TP4 FP16 target verify, set these flags on all ranks before
+initialization and CUDA graph capture.
+
+```bash
+export SGLANG_ENABLE_RING4_ALL_REDUCE=1
+export SGLANG_V100_NVFP4_MOE_DECODE=1
+export SGLANG_V100_MOE_DOWN_FUSE_SHARED_FULL=1
+```
+
+The full-batch flag defaults to off. It takes precedence over
+`SGLANG_V100_MOE_DOWN_RING4_OVERLAP` and works independently of the split
+store flag `SGLANG_V100_MOE_DOWN_FUSE_SHARED`. The existing eligibility
+checks apply, including at least 16 verify rows and a full message within
+the Ring4 byte cap (up to 25 rows at the default 128 KiB). Unsupported
+inputs use the normal FFN path.
+
+Shared projection and gating run on a side stream alongside routed Gate/up.
+One Down kernel combines the gated shared output after rounding the routed
+sum to FP16. Each eligible FFN issues one full-batch Ring4 reduction.
+For a four-GPU graph comparison, keep bidirectional exchange off because
+splitting can change the FP32 pairing order.
+
+```bash
+PYTHONPATH=python SGLANG_RING4_BIDIRECTIONAL=0 torchrun --standalone --nproc-per-node=4 scripts/v100/check_moe_down_ring4.py --rows 16 17 24
+```
+
+The benchmark simulates shared projection with a copy. Compare
+`full+shared` with `full` and confirm throughput separately on the model.
+
 ### Ring4 startup tuning (experimental)
 
 With `SGLANG_ENABLE_RING4_ALL_REDUCE=1`, set `SGLANG_RING4_AUTOTUNE=1` on all

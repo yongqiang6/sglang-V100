@@ -10,7 +10,7 @@ import torch.distributed as dist
 from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
 from sglang.kernels.ops.moe import sm70_nvfp4_moe_decode as sm70
 from sglang.srt.environ import envs
-from sglang.srt.layers.moe.qwen4_ring4 import split_down_ring4
+from sglang.srt.layers.moe.qwen4_ring4 import down_ring4
 from sglang.test.kernels.sm70_nvfp4_moe import make_inputs, make_weights
 
 
@@ -38,21 +38,32 @@ def check(comm, weights, rows, iters, rank):
     shared = torch.randn_like(hidden)
     gate = torch.randn_like(hidden[0]) * 0.0001
 
-    def baseline():
-        partial = sm70.sm70_nvfp4_moe_decode(*inputs)
-        fused_gate_sigmoid_mul_add(hidden, gate, shared, partial)
-        return comm.custom_all_reduce(partial)
-
-    def pipeline():
+    def project():
         comm.down_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(comm.down_stream):
-            projected = shared.clone()
-        return split_down_ring4(hidden, weights, ids, scores, projected, gate, comm)
+            return shared.clone()
+
+    def baseline():
+        projected = project()
+        partial = sm70.sm70_nvfp4_moe_decode(*inputs)
+        main = torch.cuda.current_stream()
+        main.wait_stream(comm.down_stream)
+        projected.record_stream(main)
+        fused_gate_sigmoid_mul_add(hidden, gate, projected, partial)
+        return comm.custom_all_reduce(partial)
+
+    def pipeline(full_batch=False):
+        projected = project()
+        return down_ring4(
+            hidden, weights, ids, scores, projected, gate, comm, full_batch=full_batch
+        )
 
     graphs = [capture(baseline)]
     for fuse in (False, True):
         with envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED.override(fuse):
             graphs.append(capture(pipeline))
+    with envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED.override(False):
+        graphs.append(capture(lambda: pipeline(full_batch=True)))
     for _ in range(5):
         ids.copy_(ids.roll(1, 0))
         shared.neg_()
@@ -75,10 +86,10 @@ def check(comm, weights, rows, iters, rank):
         return
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
-    samples = [[], [], []]
+    samples = [[] for _ in graphs]
     for i in range(iters):
-        for offset in range(3):
-            j = (i + offset) % 3
+        for offset in range(len(graphs)):
+            j = (i + offset) % len(graphs)
             start.record()
             graphs[j][0].replay()
             end.record()
@@ -87,10 +98,11 @@ def check(comm, weights, rows, iters, rank):
     times = torch.tensor(samples)
     dist.all_reduce(times, op=dist.ReduceOp.MAX)
     if not rank:
-        base, split, fused = map(median, times.tolist())
+        base, split, fused, full_fused = map(median, times.tolist())
         print(
             f"worst rank median: full={base:.2f}us split={split:.2f}us "
-            f"split+shared={fused:.2f}us speedup_vs_split={split / fused:.3f}"
+            f"split+shared={fused:.2f}us speedup_vs_split={split / fused:.3f} "
+            f"full+shared={full_fused:.2f}us speedup_vs_full={base / full_fused:.3f}"
         )
 
 

@@ -1662,7 +1662,10 @@ class Qwen4ExpLayerExtensionMixin:
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
         self._overlap_down = (
             _is_cuda
-            and envs.SGLANG_V100_MOE_DOWN_RING4_OVERLAP.get()
+            and (
+                envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED_FULL.get()
+                or envs.SGLANG_V100_MOE_DOWN_RING4_OVERLAP.get()
+            )
             and isinstance(self.mlp, Qwen2MoeSparseMoeBlock)
         )
 

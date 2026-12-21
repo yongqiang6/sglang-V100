@@ -10,8 +10,8 @@ from sglang.kernels.ops.moe import sm70_nvfp4_moe_decode as sm70
 from sglang.srt.environ import envs
 
 
-def split_down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm):
-    """The caller guarantees aligned TP4 inputs and an ordered Ring4 workspace."""
+def down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm, *, full_batch):
+    """Run one fused Down or overlap two Down slices with ordered reductions."""
     main = torch.cuda.current_stream(hidden.device)
     side = comm.down_stream
     gate = None
@@ -19,22 +19,36 @@ def split_down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm):
         shared is not None
         and shared.dtype == torch.float16
         and shared.is_contiguous()
-        and envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED.get()
+        and (full_batch or envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED.get())
     ):
         # The projection was enqueued on side before this call. Keep its
         # scalar gate on that stream while the main stream computes Gate/up.
         with torch.cuda.stream(side):
             gate = shared_gate_values(hidden, gate_weight)
 
+    if full_batch and gate is None:
+        # Join any projection already queued before returning to the normal FFN.
+        main.wait_stream(side)
+        return None
+
     native = sm70._load_ops()
     rows = hidden.shape[0]
-    split = rows // 2
     partial = torch.empty_like(hidden)
-    result = torch.empty_like(hidden)
     buffers = sm70.fused_buffers(ids.numel(), hidden.device)
     native.gate_only(hidden, *weights, ids, scores, *buffers, partial)
     pre = buffers[0].view(rows, sm70.TOP_K, -1)
     _, w2, _, scales, _, global_scale = weights
+
+    if full_batch:
+        # Only the projection and its gate ran on the side stream. Join once
+        # after routed Gate/up, then keep Down and the TP sum on main.
+        main.wait_stream(side)
+        shared.record_stream(main)
+        gate.record_stream(main)
+        native.down_rows_shared(
+            pre, w2, scales, global_scale, ids, scores, partial, shared, gate
+        )
+        return comm.custom_all_reduce(partial)
 
     def down(chunk):
         args = (
@@ -58,6 +72,8 @@ def split_down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm):
                 hidden[chunk], gate_weight, shared[chunk], partial[chunk]
             )
 
+    split = rows // 2
+    result = torch.empty_like(hidden)
     # Both buffers belong to the main stream. Fork after the first Down, then
     # join before reusing the communicator or releasing any shared storage.
     first, second = slice(None, split), slice(split, None)
@@ -122,6 +138,8 @@ def try_overlap_down(hidden, mlp):
         not isinstance(comm, Ring4AllReduce)
         or comm.disabled
         or comm.down_stream is None
+        or (comm.full_down and mlp.shared_expert is None)
+        or (mlp.shared_expert is not None and mlp.shared_expert_gate is None)
         or not comm.should_custom_ar(hidden)
     ):
         return None
@@ -171,4 +189,6 @@ def try_overlap_down(hidden, mlp):
         with torch.cuda.stream(comm.down_stream):
             shared = mlp._forward_shared_experts(hidden, apply_gate=False)
     gate = mlp.shared_expert_gate.weight.squeeze() if shared is not None else None
-    return split_down_ring4(hidden, weights, ids, scores, shared, gate, comm)
+    return down_ring4(
+        hidden, weights, ids, scores, shared, gate, comm, full_batch=comm.full_down
+    )
