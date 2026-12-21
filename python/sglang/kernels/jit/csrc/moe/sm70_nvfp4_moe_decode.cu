@@ -698,7 +698,7 @@ gate_up_fused_kernel(const __half* __restrict__ input,
 // token's 10x160 SwiGLU once per CTA into shared memory instead of per
 // thread. CTA order is tile-major (all tokens of one tile adjacent) so tokens
 // that share experts stream those weights through L2 together.
-template <int C, int QWD, int NSTAGE, int MINB, bool SACT>
+template <int C, int QWD, int NSTAGE, int MINB, bool SACT, bool AddShared = false>
 __global__ void __launch_bounds__(kRouteSplits * (C / 8) / QWD, MINB)
 down_fused_kernel(const float* __restrict__ pre_act,
                   const uint32_t* __restrict__ weight,
@@ -706,7 +706,9 @@ down_fused_kernel(const float* __restrict__ pre_act,
                   const float* __restrict__ global_scales,
                   const int* __restrict__ topk_ids,
                   const float* __restrict__ topk_weights, int batch_size,
-                  __half* __restrict__ output) {
+                  __half* __restrict__ output,
+                  const __half* __restrict__ shared = nullptr,
+                  const float* __restrict__ gate = nullptr) {
   constexpr int kThreadsK2 = kRouteSplits * (C / 8) / QWD;
   constexpr int kTilesPerGnt = 256 / C;
   constexpr int kRowWords = C / 8;          // words of this tile per 32-word row
@@ -863,7 +865,15 @@ down_fused_kernel(const float* __restrict__ pre_act,
   if (t < C) {
     const int w = sub * kRowWords + (t >> 3);
     const int col = gnt * 256 + (w & 3) * 64 + (w >> 2) * 8 + (t & 7);
-    output[token * kHidden + col] = __float2half_rn(sum);
+    const int index = token * kHidden + col;
+    // Match the standalone FP16 Down store followed by the Triton FP32 FMA.
+    const __half routed = __float2half_rn(sum);
+    if constexpr (AddShared) {
+      output[index] = __float2half_rn(
+          __fmaf_rn(gate[token], __half2float(shared[index]), __half2float(routed)));
+    } else {
+      output[index] = routed;
+    }
   }
 }
 
@@ -1497,9 +1507,9 @@ void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
 
 // Each slice uses the full-batch M>4 specialization, including the same
 // split reduction order. Row slicing does not change Marlin weight offsets.
-void down_rows(torch::Tensor pre, torch::Tensor w2, torch::Tensor scales,
+void down_rows_impl(torch::Tensor pre, torch::Tensor w2, torch::Tensor scales,
                torch::Tensor global, torch::Tensor ids, torch::Tensor weights,
-               torch::Tensor output) {
+               torch::Tensor output, torch::Tensor shared, torch::Tensor gate) {
   const int64_t rows = output.size(0);
   TORCH_CHECK(output.is_cuda() && output.is_contiguous() && rows >= 1 &&
                   rows <= kMaxTokens && output.numel() == rows * kHidden,
@@ -1518,13 +1528,34 @@ void down_rows(torch::Tensor pre, torch::Tensor w2, torch::Tensor scales,
               "invalid TP4 Down slice");
   const at::cuda::OptionalCUDAGuard guard(device_of(output));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream(output.get_device());
-  vec::down_fused_kernel<256, 2, 2, 1, true>
-      <<<rows * (kHidden / 256), vec::kRouteSplits * 16, 0, stream>>>(
-          pre.data_ptr<float>(), reinterpret_cast<const uint32_t*>(w2.data_ptr<int>()),
-          reinterpret_cast<const uint8_t*>(scales.data_ptr()), global.data_ptr<float>(),
-          ids.data_ptr<int>(), weights.data_ptr<float>(), static_cast<int>(rows),
-          reinterpret_cast<__half*>(output.data_ptr<at::Half>()));
+  const auto* wp = reinterpret_cast<const uint32_t*>(w2.data_ptr<int>());
+  const auto* sp = reinterpret_cast<const uint8_t*>(scales.data_ptr());
+  auto* out = reinterpret_cast<__half*>(output.data_ptr<at::Half>());
+  const int blocks = rows * (kHidden / 256);
+  constexpr int threads = vec::kRouteSplits * 16;
+  if (shared.defined()) {
+    TORCH_CHECK(shared.device() == output.device() && shared.is_contiguous() &&
+                    shared.sizes() == output.sizes() && gate.device() == output.device() &&
+                    gate.is_contiguous() && gate.numel() == rows,
+                "expected contiguous shared output and one gate per Down row");
+    vec::down_fused_kernel<256, 2, 2, 1, true, true>
+        <<<blocks, threads, 0, stream>>>(
+            pre.data_ptr<float>(), wp, sp, global.data_ptr<float>(), ids.data_ptr<int>(),
+            weights.data_ptr<float>(), rows, out,
+            reinterpret_cast<const __half*>(shared.data_ptr<at::Half>()), gate.data_ptr<float>());
+  } else {
+    vec::down_fused_kernel<256, 2, 2, 1, true>
+        <<<blocks, threads, 0, stream>>>(
+            pre.data_ptr<float>(), wp, sp, global.data_ptr<float>(), ids.data_ptr<int>(),
+            weights.data_ptr<float>(), rows, out);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void down_rows(torch::Tensor pre, torch::Tensor w2, torch::Tensor scales,
+               torch::Tensor global, torch::Tensor ids, torch::Tensor weights,
+               torch::Tensor output) {
+  down_rows_impl(pre, w2, scales, global, ids, weights, output, {}, {});
 }
 
 void topk10_softmax(torch::Tensor logits, torch::Tensor topk_weights, torch::Tensor topk_ids) {
@@ -1625,6 +1656,7 @@ void decode_ep4(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gate_only", &sm70_nvfp4_moe::decode<true>);
   m.def("down_rows", &sm70_nvfp4_moe::down_rows);
+  m.def("down_rows_shared", &sm70_nvfp4_moe::down_rows_impl);
   m.def("decode", &sm70_nvfp4_moe::decode<false>, "Qwen3.8 small-batch SM70 NVFP4 MoE decode");
   m.def("decode_ep4", &sm70_nvfp4_moe::decode_ep4,
         "Qwen3.8 EP4 SM70 NVFP4 MoE decode (E=128, I=640, M <= 256)");

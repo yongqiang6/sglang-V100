@@ -74,7 +74,23 @@ PYTHONPATH=python python3 scripts/v100/check_moe_down_ring4.py --local-copy --ro
 PYTHONPATH=python torchrun --standalone --nproc-per-node=4 scripts/v100/check_moe_down_ring4.py --rows 16 17 24 --iterations 100
 ```
 
-四卡脚本对比整批和双流 CUDA Graph，检查每轮改变路由与共享专家输入后的
+四卡脚本轮换对比整批、双流、双流加方案 C 三种 CUDA Graph，检查改变路由与门控权重后的
 逐位一致性，并对每轮四卡最大耗时取中位数。测量包含 Gate/up、Down、共享专家
 门控加法和归约。共享投影用预生成张量代替，流水线另含侧流复制以检查跨流依赖。
 微基准使用热缓存，不能代替模型端到端测试。
+
+## 方案 C 共享专家乘加融合
+
+在 P1.2 的两个开关基础上设置 `SGLANG_V100_MOE_DOWN_FUSE_SHARED=1`，然后
+重新捕获图。默认值为 0。仅在有连续 FP16 共享专家输出的双流分块路径启用。
+关闭这个开关仍可保留 P1.2。P0 配对与此开关独立。
+
+通信流在共享专家投影之后，沿用 Triton 的归约布局，一次计算整批每行的 FP32
+sigmoid 标量。主流在 Down A 之前等到投影和标量都就绪。两个 Down kernel
+各自按输出列读取共享专家值，先把路由结果舍入为 FP16，再用 FP32 FMA 计算
+门控乘加并写回 FP16，保留原有舍入点。Ring4 的两次调用顺序不变。
+
+相对 P1.2，每层从两次分块门控加法变为一次整批标量计算，净少一次 kernel
+启动。省掉一次路由输出的写回和重读，逻辑流量为 M × 2560 × 4 字节，
+另有 FP32 标量读写。主流等待共享专家的时点提前，需对照实际 FFN 总耗时。
+基准的 `speedup_vs_split` 是未融合分块耗时除以融合分块耗时，大于 1 表示加速。

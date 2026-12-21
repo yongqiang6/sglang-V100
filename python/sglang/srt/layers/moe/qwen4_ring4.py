@@ -2,13 +2,30 @@
 
 import torch
 
-from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
+from sglang.kernels.ops.elementwise.elementwise import (
+    fused_gate_sigmoid_mul_add,
+    shared_gate_values,
+)
 from sglang.kernels.ops.moe import sm70_nvfp4_moe_decode as sm70
 from sglang.srt.environ import envs
 
 
 def split_down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm):
     """The caller guarantees aligned TP4 inputs and an ordered Ring4 workspace."""
+    main = torch.cuda.current_stream(hidden.device)
+    side = comm.down_stream
+    gate = None
+    if (
+        shared is not None
+        and shared.dtype == torch.float16
+        and shared.is_contiguous()
+        and envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED.get()
+    ):
+        # The projection was enqueued on side before this call. Keep its
+        # scalar gate on that stream while the main stream computes Gate/up.
+        with torch.cuda.stream(side):
+            gate = shared_gate_values(hidden, gate_weight)
+
     native = sm70._load_ops()
     rows = hidden.shape[0]
     split = rows // 2
@@ -20,7 +37,7 @@ def split_down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm):
     _, w2, _, scales, _, global_scale = weights
 
     def down(chunk):
-        native.down_rows(
+        args = (
             pre[chunk],
             w2,
             scales,
@@ -30,8 +47,13 @@ def split_down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm):
             partial[chunk],
         )
 
+        if gate is None:
+            native.down_rows(*args)
+        else:
+            native.down_rows_shared(*args, shared[chunk], gate[chunk])
+
     def add_shared(chunk):
-        if shared is not None:
+        if shared is not None and gate is None:
             fused_gate_sigmoid_mul_add(
                 hidden[chunk], gate_weight, shared[chunk], partial[chunk]
             )
@@ -39,14 +61,16 @@ def split_down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm):
     # Both buffers belong to the main stream. Fork after the first Down, then
     # join before reusing the communicator or releasing any shared storage.
     first, second = slice(None, split), slice(split, None)
-    main = torch.cuda.current_stream(hidden.device)
-    side = comm.down_stream
-    down(first)
-    # When the shared projection ran on side, snapshot only that work before
-    # enqueueing A's reduction. Down B must not wait for Ring4 A.
+    # Only the fused store reads shared data in Down A. In both cases
+    # snapshot side before Ring4 A so Down B stays independent of it.
+    if gate is None:
+        down(first)
     if shared is not None:
         main.wait_stream(side)
         shared.record_stream(main)
+    if gate is not None:
+        gate.record_stream(main)
+        down(first)
     side.wait_stream(main)
     with torch.cuda.stream(side):
         add_shared(first)

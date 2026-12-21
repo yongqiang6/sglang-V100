@@ -148,5 +148,40 @@ def test_paired_gate_bitwise(weights, tokens):
     assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
 
 
+@torch.inference_mode()
+def test_down_shared_store_bitwise(weights):
+    from sglang.kernels.ops.elementwise.elementwise import (
+        fused_gate_sigmoid_mul_add,
+        shared_gate_values,
+    )
+
+    inputs = make_inputs(17, weights, inactive_routes=True)
+    hidden, ids, scores = inputs[0], inputs[-2], inputs[-1]
+    ids[1].fill_(-1)
+    shared = torch.randn_like(hidden)
+    weight = torch.randn_like(hidden[0]) * 0.0001
+    gate = shared_gate_values(hidden, weight)
+    native = sm70._load_ops()
+    buffers = sm70.fused_buffers(ids.numel(), hidden.device)
+    ref, out = torch.empty_like(hidden), torch.empty_like(hidden)
+    native.decode(*inputs, *buffers, ref)
+    fused_gate_sigmoid_mul_add(hidden, weight, shared, ref)
+    pre = buffers[0].view(17, sm70.TOP_K, -1)
+    _, w2, _, scales, _, global_scale = weights
+    for chunk in (slice(None, 8), slice(8, None)):
+        native.down_rows_shared(
+            pre[chunk],
+            w2,
+            scales,
+            global_scale,
+            ids[chunk],
+            scores[chunk],
+            out[chunk],
+            shared[chunk],
+            gate[chunk],
+        )
+    assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

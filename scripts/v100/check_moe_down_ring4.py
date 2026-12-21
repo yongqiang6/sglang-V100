@@ -49,14 +49,19 @@ def check(comm, weights, rows, iters, rank):
             projected = shared.clone()
         return split_down_ring4(hidden, weights, ids, scores, projected, gate, comm)
 
-    graphs = [capture(baseline), capture(pipeline)]
+    graphs = [capture(baseline)]
+    for fuse in (False, True):
+        with envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED.override(fuse):
+            graphs.append(capture(pipeline))
     for _ in range(5):
         ids.copy_(ids.roll(1, 0))
         shared.neg_()
+        gate.neg_()
         for graph, _ in graphs:
             graph.replay()
-        equal = torch.equal(
-            graphs[0][1].view(torch.int16), graphs[1][1].view(torch.int16)
+        equal = all(
+            torch.equal(graphs[0][1].view(torch.int16), output.view(torch.int16))
+            for _, output in graphs[1:]
         )
         if dist.is_initialized():
             status = torch.tensor(int(equal))
@@ -70,9 +75,10 @@ def check(comm, weights, rows, iters, rank):
         return
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
-    samples = [[], []]
+    samples = [[], [], []]
     for i in range(iters):
-        for j in (i % 2, 1 - i % 2):
+        for offset in range(3):
+            j = (i + offset) % 3
             start.record()
             graphs[j][0].replay()
             end.record()
@@ -81,8 +87,11 @@ def check(comm, weights, rows, iters, rank):
     times = torch.tensor(samples)
     dist.all_reduce(times, op=dist.ReduceOp.MAX)
     if not rank:
-        base, split = map(median, times.tolist())
-        print(f"worst rank median: full={base:.2f}us split={split:.2f}us")
+        base, split, fused = map(median, times.tolist())
+        print(
+            f"worst rank median: full={base:.2f}us split={split:.2f}us "
+            f"split+shared={fused:.2f}us speedup_vs_split={split / fused:.3f}"
+        )
 
 
 @torch.inference_mode()

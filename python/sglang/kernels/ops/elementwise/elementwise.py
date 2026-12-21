@@ -210,20 +210,24 @@ def _fused_gate_sigmoid_mul_add_kernel(
 def _launch_fused_gate_sigmoid_mul(
     hidden_states: torch.Tensor,
     gate_weight: torch.Tensor,
-    shared_output: torch.Tensor,
+    shared_output: torch.Tensor | None,
     output: torch.Tensor,
     *,
     do_add: bool,
 ) -> None:
     assert hidden_states.is_contiguous(), "hidden_states must be contiguous"
     assert gate_weight.is_contiguous(), "gate_weight must be contiguous"
-    assert shared_output.is_contiguous(), "shared_output must be contiguous"
+    gate_only = shared_output is None
     assert output.is_contiguous(), "output must be contiguous"
 
     num_tokens, hidden_dim = hidden_states.shape
     assert gate_weight.shape == (hidden_dim,)
-    assert shared_output.shape == (num_tokens, hidden_dim)
-    assert output.shape == (num_tokens, hidden_dim)
+    if gate_only:
+        assert not do_add and output.shape == (num_tokens,)
+        assert output.dtype == torch.float32
+    else:
+        assert shared_output.is_contiguous()
+        assert shared_output.shape == output.shape == (num_tokens, hidden_dim)
 
     max_warps = 16 if _is_hip else 32
     config = {
@@ -247,10 +251,21 @@ def _launch_fused_gate_sigmoid_mul(
         hidden_dim=hidden_dim,
         DO_ADD=do_add,
         USE_PDL=use_pdl,
-        GATE_ONLY=False,
+        GATE_ONLY=gate_only,
         **config,
         **pdl_kwargs,
     )
+
+
+def shared_gate_values(
+    hidden_states: torch.Tensor, gate_weight: torch.Tensor
+) -> torch.Tensor:
+    """Compute one FP32 sigmoid per row with the fused add's reduction layout."""
+    gate = torch.empty(
+        hidden_states.shape[0], device=hidden_states.device, dtype=torch.float32
+    )
+    _launch_fused_gate_sigmoid_mul(hidden_states, gate_weight, None, gate, do_add=False)
+    return gate
 
 
 def fused_gate_sigmoid_mul(
