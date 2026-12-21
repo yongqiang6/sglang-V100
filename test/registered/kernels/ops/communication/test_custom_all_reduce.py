@@ -323,18 +323,22 @@ def test_custom_all_reduce_eager_plan_follows_config() -> None:
 
 
 @pytest.mark.parametrize(
-    "num_blocks,use_register_cache,optimize_sync,tagged_packets,autotune",
+    "num_blocks,use_register_cache,optimize_sync,tagged_packets,autotune,bidirectional",
     [
-        (4, False, False, False, False),
-        (4, False, True, False, False),
-        (4, True, True, False, False),
-        (1, True, True, False, False),
-        (4, True, True, True, False),
-        (1, True, True, True, False),
-        (0, True, True, False, False),
-        (0, False, False, False, False),
-        (0, True, True, True, False),
-        (0, True, True, False, True),
+        (4, False, False, False, False, False),
+        (4, False, True, False, False, False),
+        (4, True, True, False, False, False),
+        (1, True, True, False, False, False),
+        (4, True, True, True, False, False),
+        (1, True, True, True, False, False),
+        (0, True, True, False, False, False),
+        (0, False, False, False, False, False),
+        (0, True, True, True, False, False),
+        (0, True, True, False, True, False),
+        (4, False, True, False, False, True),
+        (4, True, True, False, False, True),
+        (4, True, True, True, False, True),
+        (0, True, True, False, True, True),
     ],
 )
 @torch.inference_mode()
@@ -344,6 +348,7 @@ def test_ring4_neighbor_only_graph_switching(
     optimize_sync: bool,
     tagged_packets: bool,
     autotune: bool,
+    bidirectional: bool,
 ) -> None:
     """Graph changes, odd collective counts and zero/non-finite data reuse inboxes."""
     if int(os.environ.get("WORLD_SIZE", "0")) != 4:
@@ -360,6 +365,7 @@ def test_ring4_neighbor_only_graph_switching(
         envs.SGLANG_RING4_MAX_BYTES.override(128 * 1024),
         envs.SGLANG_RING4_NUM_BLOCKS.override(num_blocks),
         envs.SGLANG_RING4_AUTOTUNE.override(autotune),
+        envs.SGLANG_RING4_BIDIRECTIONAL.override(bidirectional),
         envs.SGLANG_RING4_USE_REGISTER_CACHE.override(use_register_cache),
         envs.SGLANG_RING4_OPT_SYNC.override(optimize_sync),
         envs.SGLANG_RING4_USE_TAGGED_PACKETS.override(tagged_packets),
@@ -419,6 +425,23 @@ def test_ring4_neighbor_only_graph_switching(
                     for nbytes in (16, 32768, 32784, 131072, 81920, 20480, 32768)
                 ]
             captures.append((graph, inp, outputs))
+
+        # The small term survives only when ranks 0 and 1 cancel first.
+        # Each CTA owns 1024 consecutive half elements per tile. All 20 KiB
+        # candidates have even CTA counts, so parity repeats across tiles.
+        tiny = 2**-14
+        inp = torch.full(
+            (10240,),
+            (65504, -65504, tiny, 0)[comm.rank],
+            dtype=torch.float16,
+            device=device,
+        )
+        expected = torch.full_like(inp, tiny)
+        if bidirectional:
+            expected.view(-1, 1024)[1::2].zero_()
+        torch.testing.assert_close(
+            comm.custom_all_reduce(inp), expected, rtol=0, atol=0
+        )
 
         patterns = [
             (0.0, 0.0),

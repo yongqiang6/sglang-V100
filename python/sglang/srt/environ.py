@@ -1412,6 +1412,7 @@ class Envs:
     SGLANG_RING4_NUM_BLOCKS = EnvInt(4)
     # Benchmark common TP4 shapes at initialization, overriding NUM_BLOCKS.
     SGLANG_RING4_AUTOTUNE = EnvBool(False)
+    SGLANG_RING4_BIDIRECTIONAL = EnvBool(False)
     SGLANG_RING4_USE_REGISTER_CACHE = EnvBool(True)
     SGLANG_RING4_OPT_SYNC = EnvBool(True)
     # Experimental data+sequence packets; doubles wire bytes to remove CTA waits.

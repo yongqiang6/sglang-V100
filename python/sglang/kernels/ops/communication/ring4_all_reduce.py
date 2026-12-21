@@ -17,6 +17,7 @@ def get_ring4_all_reduce_module(
     register_tiles: int = 0,
     optimize_sync: bool = True,
     tagged_packets: bool = False,
+    bidirectional: bool = False,
 ):
     if not 1 <= num_blocks <= 16:
         raise ValueError("Ring4 needs between one and sixteen blocks")
@@ -28,12 +29,14 @@ def get_ring4_all_reduce_module(
         str(register_tiles),
         str(int(optimize_sync)),
         str(int(tagged_packets)),
+        str(int(bidirectional)),
         cuda_files=["distributed/ring4_all_reduce.cuh"],
         cuda_wrappers=[
             (
                 "all_reduce",
                 f"Ring4AllReduceKernel<{num_blocks}, {register_tiles}, "
-                f"{str(optimize_sync).lower()}, {str(tagged_packets).lower()}>::run",
+                f"{str(optimize_sync).lower()}, {str(tagged_packets).lower()}, "
+                f"{str(bidirectional).lower()}>::run",
             )
         ],
     )
@@ -63,6 +66,7 @@ def ring4_all_reduce(
     *,
     output: torch.Tensor | None = None,
     register_tiles: int | None = None,
+    bidirectional: bool = False,
 ) -> torch.Tensor:
     """Sum four FP16 inputs using only the two supplied NVLink neighbor mappings.
 
@@ -70,6 +74,7 @@ def ring4_all_reduce(
     max_bytes. Both neighbor mappings must reference workspaces of the same
     capacity and launch geometry. The output has the input's shape and dtype.
     Register caching only changes per-thread storage, never CTA ownership.
+    Bidirectional mode reverses the pair-sum order on odd CTAs on every rank.
     Workspace layout and counter width must match tagged_packets on all ranks.
     """
     if output is None:
@@ -83,7 +88,7 @@ def ring4_all_reduce(
             input.numel() * input.element_size(), num_blocks
         )
     get_ring4_all_reduce_module(
-        num_blocks, register_tiles, optimize_sync, tagged_packets
+        num_blocks, register_tiles, optimize_sync, tagged_packets, bidirectional
     ).all_reduce(
         input.view(-1),
         output.view(-1),

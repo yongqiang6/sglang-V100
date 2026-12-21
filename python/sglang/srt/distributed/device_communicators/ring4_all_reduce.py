@@ -59,6 +59,7 @@ class Ring4AllReduce:
         self.num_blocks = envs.SGLANG_RING4_NUM_BLOCKS.get()
         self.use_register_cache = envs.SGLANG_RING4_USE_REGISTER_CACHE.get()
         self.autotune = envs.SGLANG_RING4_AUTOTUNE.get() and self.use_register_cache
+        self.bidirectional = envs.SGLANG_RING4_BIDIRECTIONAL.get()
         self.tuned = {}
         self.optimize_sync = envs.SGLANG_RING4_OPT_SYNC.get()
         self.tagged_packets = envs.SGLANG_RING4_USE_TAGGED_PACKETS.get()
@@ -91,6 +92,7 @@ class Ring4AllReduce:
             self.workspace_regions,
             self.overlap_down,
             self.autotune,
+            self.bidirectional,
             use_hc_pair,
         )
         # Diverging between one full and two split calls would desynchronize
@@ -135,7 +137,11 @@ class Ring4AllReduce:
                         variants.update(choices)
             for blocks, tiles in sorted(variants):
                 get_ring4_all_reduce_module(
-                    blocks, tiles, self.optimize_sync, self.tagged_packets
+                    blocks,
+                    tiles,
+                    self.optimize_sync,
+                    self.tagged_packets,
+                    self.bidirectional,
                 )
         except Exception as exc:
             error = repr(exc)
@@ -160,7 +166,7 @@ class Ring4AllReduce:
         logger.info(
             "Ring4 enabled: rank=%d cycle=%s partners=(%d,%d) max_bytes=%d "
             "workspace=%d bytes blocks=%d register_cache=%s optimize_sync=%s "
-            "tagged_packets=%s regions=%s; "
+            "tagged_packets=%s bidirectional=%s regions=%s; "
             "FP16 input, FP32 pair sums, neighbor IPC only",
             self.rank,
             self.order,
@@ -172,6 +178,7 @@ class Ring4AllReduce:
             self.use_register_cache,
             self.optimize_sync,
             self.tagged_packets,
+            self.bidirectional,
             [
                 (region.max_bytes, region.num_blocks)
                 for region in self.workspace_regions
@@ -343,6 +350,7 @@ class Ring4AllReduce:
             self.tagged_packets,
             output=output,
             register_tiles=tiles,
+            bidirectional=self.bidirectional,
         )
 
     @contextmanager

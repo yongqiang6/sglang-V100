@@ -151,7 +151,7 @@ SGL_DEVICE void ring4_all_reduce_registers(
 
 /// Two matchings on the cycle: exchange inputs, then exchange FP32 pair sums.
 template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync>
-__global__ void __launch_bounds__(128) ring4_all_reduce_kernel(
+SGL_DEVICE void ring4_all_reduce_impl(
     const half* __restrict__ input,
     half* __restrict__ output,
     Ring4Workspace<kBlocks> local,
@@ -217,13 +217,54 @@ __global__ void __launch_bounds__(128) ring4_all_reduce_kernel(
   if (threadIdx.x == 0) *local.counter() = sequence;
 }
 
+template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync>
+__global__ void __launch_bounds__(128) ring4_all_reduce_kernel(
+    const half* __restrict__ input,
+    half* __restrict__ output,
+    Ring4Workspace<kBlocks> local,
+    Ring4Workspace<kBlocks> first_peer,
+    Ring4Workspace<kBlocks> second_peer,
+    uint32_t num_vecs) {
+  ring4_all_reduce_impl<kBlocks, kRegisterTiles, kOptimizeSync>(
+      input, output, local, first_peer, second_peer, num_vecs);
+}
+
 }  // namespace sglang
 
 #include "ring4_tagged_all_reduce.cuh"
 
 namespace sglang {
 
-template <uint32_t kBlocks, uint32_t kRegisterTiles = 0, bool kOptimizeSync = true, bool kTagged = false>
+// The same CTA owns a vector and its flags on all ranks, including tail
+// CTAs. Reverse both matchings together without changing inbox ownership.
+template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync, bool kTagged>
+__global__ void __launch_bounds__(128) ring4_all_reduce_bidirectional_kernel(
+    const half* __restrict__ input,
+    half* __restrict__ output,
+    Ring4Workspace<kBlocks, kTagged> local,
+    Ring4Workspace<kBlocks, kTagged> first_peer,
+    Ring4Workspace<kBlocks, kTagged> second_peer,
+    uint32_t num_vecs) {
+  if (blockIdx.x & 1u) {
+    const auto tmp = first_peer;
+    first_peer = second_peer;
+    second_peer = tmp;
+  }
+  if constexpr (kTagged) {
+    ring4_all_reduce_tagged_impl<kBlocks, kRegisterTiles>(
+        input, output, local, first_peer, second_peer, num_vecs);
+  } else {
+    ring4_all_reduce_impl<kBlocks, kRegisterTiles, kOptimizeSync>(
+        input, output, local, first_peer, second_peer, num_vecs);
+  }
+}
+
+template <
+    uint32_t kBlocks,
+    uint32_t kRegisterTiles = 0,
+    bool kOptimizeSync = true,
+    bool kTagged = false,
+    bool kBidirectional = false>
 struct Ring4AllReduceKernel {
   static_assert(kBlocks >= 1 && kBlocks <= 16);
   static_assert(kRegisterTiles <= 4);
@@ -254,7 +295,9 @@ struct Ring4AllReduceKernel {
     const auto first_peer = Ring4Workspace<kBlocks, kTagged>{reinterpret_cast<uint8_t*>(first_peer_ptr), cap};
     const auto second_peer = Ring4Workspace<kBlocks, kTagged>{reinterpret_cast<uint8_t*>(second_peer_ptr), cap};
     const auto kernel = [] {
-      if constexpr (kTagged) {
+      if constexpr (kBidirectional) {
+        return ring4_all_reduce_bidirectional_kernel<kBlocks, kRegisterTiles, kOptimizeSync, kTagged>;
+      } else if constexpr (kTagged) {
         return ring4_all_reduce_tagged_kernel<kBlocks, kRegisterTiles>;
       } else {
         return ring4_all_reduce_kernel<kBlocks, kRegisterTiles, kOptimizeSync>;

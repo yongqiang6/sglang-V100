@@ -614,6 +614,20 @@ rank 0 logs the median of the slowest rank's time per round and the winning
 configuration. Other sizes use 4 CTAs through 32 KiB and 16 above it.
 The selection lasts for the communicator's lifetime.
 
+### Bidirectional Ring4 (experimental)
+
+Set `SGLANG_ENABLE_RING4_ALL_REDUCE=1` and `SGLANG_RING4_BIDIRECTIONAL=1`
+on all four ranks. The latter defaults to off and works with or without
+startup tuning. Odd CTAs exchange with the second neighbor first. Even
+CTAs retain the original order. A single active CTA uses one direction.
+The default untagged protocol still sends one FP16 input and one FP32 pair
+sum per element, with no additional collective.
+
+Changing the pairing can change FP32 rounding and the final FP16 output.
+When both options are enabled, the selected CTA count also determines which
+elements reverse direction. Compare acceptance length and throughput across
+C1/C2/C4/C6 before enabling this in production.
+
 ### Direct HC pair exchange (experimental)
 
 Enable all three flags before loading the model on every rank.

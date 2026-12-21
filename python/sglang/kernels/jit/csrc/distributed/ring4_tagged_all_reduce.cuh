@@ -157,7 +157,7 @@ SGL_DEVICE void ring4_packet_tiles(
 }
 
 template <uint32_t kBlocks, uint32_t kRegisterTiles>
-__global__ void __launch_bounds__(128) ring4_all_reduce_tagged_kernel(
+SGL_DEVICE void ring4_all_reduce_tagged_impl(
     const half* __restrict__ input,
     half* __restrict__ output,
     Ring4Workspace<kBlocks, true> local,
@@ -192,6 +192,18 @@ __global__ void __launch_bounds__(128) ring4_all_reduce_tagged_kernel(
     volatile uint64_t* counter = local.counter();
     *counter = *counter + 1;
   }
+}
+
+template <uint32_t kBlocks, uint32_t kRegisterTiles>
+__global__ void __launch_bounds__(128) ring4_all_reduce_tagged_kernel(
+    const half* __restrict__ input,
+    half* __restrict__ output,
+    Ring4Workspace<kBlocks, true> local,
+    Ring4Workspace<kBlocks, true> first_peer,
+    Ring4Workspace<kBlocks, true> second_peer,
+    uint32_t num_vecs) {
+  ring4_all_reduce_tagged_impl<kBlocks, kRegisterTiles>(
+      input, output, local, first_peer, second_peer, num_vecs);
 }
 
 }  // namespace sglang
