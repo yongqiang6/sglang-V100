@@ -991,6 +991,7 @@ class TestSm70DecodeFusionGates(CustomTestCase):
             params_dtype=torch.float16,
             config=SimpleNamespace(hc_per_branch_norm=True),
             _sm70_mix=True,
+            _sm70_pair_sharded=False,
             _sm70_mix_supported=lambda x: True,
             _sm70_sharded_hc_runtime=lambda x: group,
             _gate_stream=None,

@@ -571,8 +571,18 @@ measured on a V100 yet, each with a switch for A/B runs:
   `SGLANG_SM70_SHARDED_HC=1` shards the FP16 mix across four TP ranks (one
   stream per rank, up to eight rows), with partials summed by the TP
   all-reduce (the ring4 communicator with `SGLANG_ENABLE_RING4_ALL_REDUCE=1`).
-  Both paths require the exact FP16 HC shape and are off by default; the
-  sharded mix keeps the full weights for rows above eight.
+  `SGLANG_SM70_PAIR_SHARDED_HC=1` is the two-way neighbor-pair compromise:
+  each rank keeps half of the four HC streams' down/up weights (positions
+  `rank % 2`: streams 0-1 or 2-3, saving about 0.6 GB/GPU of replicated HC
+  weights at the default 95 modules), pairs with the first ring neighbor from
+  `SGLANG_RING4_ORDER`, and exchanges the two partial projections with one
+  packed TP all-reduce for decode/verify rows up to 256. Larger prefill
+  chunks gather the partner half over neighbor CUDA IPC into a shared
+  full-weight scratch and reuse `hc_mix_gemm`. It requires TP4, `pp_size=1`,
+  no DP attention or MoE A2A, works with W8A16 dense (pair-sharded HC takes
+  precedence over W8A16 HC), and is off by default. The three HC paths require
+  the exact FP16 HC shape; `SGLANG_SM70_SHARDED_HC` keeps the full weights for
+  rows above eight.
 
 The native QSA split combine accepts up to 256 rows and 4 or 6 heads
 (including an optional sigmoid gate); the draft's FP16 MoE keeps buffers for 64
@@ -718,6 +728,12 @@ Done without V100 hardware:
   instead of truncating to four rows. Not run on a V100 in this tree, and
   accuracy/hash/accept-length gates with `SGLANG_SM70_W8A16_DENSE=1` are
   still open.
+- Pair-sharded FP16 HC: the `sm70_hc_pair_sharded` kernels were checked on
+  the local GPU against the eager mix for 1..8 rows (max relative error
+  < 0.1%), the full-weight gather from both pair sides is bit-exact, and the
+  CPU dispatch/slicing/post-load tests cover both pair positions and the
+  W8A16 precedence. Not yet run on a V100 with four GPUs for IPC/neighbor
+  pairing or throughput.
 - Greedy prompt lookup: the ported `GreedyPromptLookup` / `PromptSuffixIndex`
   unit tests pass on CPU, including suffix-history updates from verified
   outputs, per-row proposals and opt-out in multi-request batches, unsupported

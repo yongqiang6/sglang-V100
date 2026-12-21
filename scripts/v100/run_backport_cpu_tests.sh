@@ -33,6 +33,7 @@ tests=(
     "test/registered/unit/spec/test_prompt_lookup.py"
     "test/registered/unit/layers/quantization/test_sm70_marlin_v100.py"
     "test/registered/unit/layers/test_sm70_w8a16_dense.py"
+    "test/registered/unit/layers/test_sm70_hc_pair_sharded.py"
     "test/registered/unit/layers/test_sm70_ple_fusions.py"
 )
 

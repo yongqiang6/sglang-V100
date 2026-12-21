@@ -133,6 +133,11 @@ class GatedResidual(HyperConnectionBase):
         role: Optional[str] = None,
     ):
         super().__init__(config, use_mix, use_combine, role)
+        self._sm70_pair_sharded = False
+        self._sm70_pair_peer_down_ptr = 0
+        self._sm70_pair_peer_up_ptr = 0
+        self._sm70_pair_side = 0
+        self._sm70_pair_idx = 0
 
         norm_dim = (
             self.config.hidden_size * self.hc_count
@@ -257,7 +262,99 @@ class GatedResidual(HyperConnectionBase):
         self._mix_compute = torch.compile(_mix_compute)
         self._combine_compute = torch.compile(_combine_compute)
 
+    def _sm70_pair_sharded_hc_post_load(self) -> None:
+        if self._sm70_pair_sharded:
+            return
+        if not envs.SGLANG_SM70_PAIR_SHARDED_HC.get():
+            return
+        from sglang.kernels.ops.gemm import sm70_hc_pair_sharded as pair
+
+        if not (
+            self._sm70_mix
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and self.config.hc_lowrank == 320
+            and self.config.params_dtype == torch.float16
+            and self._sm70_has_inject
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (7, 0)
+        ):
+            return
+        w_down = self.input_mix_weight_down
+        w_up = self.input_mix_weight_up
+        old_wd, old_wu = w_down.weight, w_up.weight
+        inject = self.block_inject_weight.weight
+        if (
+            old_wd.dtype != torch.float16
+            or old_wu.dtype != torch.float16
+            or not old_wd.is_cuda
+            or not old_wu.is_cuda
+            or old_wd.device != old_wu.device
+            or tuple(old_wd.shape) != (pair.LOWRANK, pair.ROW_SIZE)
+            or tuple(old_wu.shape) != (pair.ROW_SIZE, pair.LOWRANK)
+            or inject.dtype != torch.float16
+            or inject.device != old_wd.device
+            or tuple(inject.shape) != (pair.HC_COUNT, pair.ROW_SIZE)
+        ):
+            return
+        from sglang.srt.distributed import get_tp_group
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        if (
+            parallel.tp_size != 4
+            or parallel.attn_tp_size != 4
+            or parallel.pp_size != 1
+            or is_dp_attention_enabled()
+            or not get_moe_a2a_backend().is_none()
+        ):
+            raise ValueError(
+                "SGLANG_SM70_PAIR_SHARDED_HC requires TP4 with pp_size=1, "
+                "no DP attention and no MoE A2A"
+            )
+        group = get_tp_group()
+        if group.world_size != 4:
+            raise ValueError("SGLANG_SM70_PAIR_SHARDED_HC requires TP4")
+        order = tuple(int(rank) for rank in envs.SGLANG_RING4_ORDER.get())
+        if len(order) != 4 or sorted(order) != [0, 1, 2, 3]:
+            raise ValueError(
+                f"SGLANG_RING4_ORDER must be a permutation of 0..3, got {order}"
+            )
+        try:
+            (
+                half_down,
+                half_up,
+                peer_down,
+                peer_up,
+                side,
+                pair_idx,
+            ) = pair.shard_weights(
+                old_wd.data,
+                old_wu.data,
+                group,
+                group.rank_in_group,
+                order,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"SGLANG_SM70_PAIR_SHARDED_HC neighbor IPC setup failed: {exc}"
+            ) from exc
+        pair.preinit_scratch(old_wd.device)
+        w_down.weight = nn.Parameter(half_down, requires_grad=False)
+        w_up.weight = nn.Parameter(half_up, requires_grad=False)
+        old_wd.data = torch.empty(0, device="cpu")
+        old_wu.data = torch.empty(0, device="cpu")
+        self._sm70_pair_peer_down_ptr = peer_down
+        self._sm70_pair_peer_up_ptr = peer_up
+        self._sm70_pair_side = side
+        self._sm70_pair_idx = pair_idx
+        self._sm70_pair_sharded = True
+
     def _sm70_w8a16_post_load(self) -> None:
+        if self._sm70_pair_sharded:
+            return
         from sglang.kernels.ops.gemm import sm70_w8a16_dense
 
         if not sm70_w8a16_dense.w8a16_dense_enabled():
@@ -407,7 +504,24 @@ class GatedResidual(HyperConnectionBase):
             if sm70_mix_ok
             else None
         )
-        if w8a16_mix:
+        if self._sm70_pair_sharded:
+            from sglang.kernels.ops.gemm import sm70_hc_pair_sharded
+            from sglang.srt.distributed import get_tp_group
+
+            mixed_input, partials = sm70_hc_pair_sharded.pair_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.block_inject_weight.weight,
+                self._sm70_pair_peer_down_ptr,
+                self._sm70_pair_peer_up_ptr,
+                self._sm70_pair_side,
+                self._sm70_pair_idx,
+                get_tp_group(),
+            )
+            if hyper_input_normed.shape[0] < 2:
+                partials = None
+        elif w8a16_mix:
             from sglang.kernels.ops.gemm.sm70_w8a16_dense import w8a16_hc_mix
 
             mixed_input = w8a16_hc_mix(

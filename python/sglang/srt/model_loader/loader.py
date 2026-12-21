@@ -1129,12 +1129,19 @@ class DefaultModelLoader(BaseModelLoader):
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
         for _, module in model.named_modules():
+            pair_post_load = getattr(module, "_sm70_pair_sharded_hc_post_load", None)
+            if pair_post_load is not None:
+                with device_loading_context(module, target_device):
+                    pair_post_load()
             post_load = getattr(module, "_sm70_w8a16_post_load", None)
             if post_load is not None:
                 with device_loading_context(module, target_device):
                     post_load()
         finalize_gfx115_weight_padding(model)
-        if envs.SGLANG_SM70_W8A16_DENSE.get() and torch.cuda.is_available():
+        if (
+            envs.SGLANG_SM70_W8A16_DENSE.get()
+            or envs.SGLANG_SM70_PAIR_SHARDED_HC.get()
+        ) and torch.cuda.is_available():
             import gc
 
             gc.collect()

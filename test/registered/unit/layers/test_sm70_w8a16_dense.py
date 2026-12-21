@@ -292,6 +292,7 @@ class TestSm70W8A16Dense(CustomTestCase):
 
         class FakeResidual:
             def __init__(self):
+                self._sm70_pair_sharded = False
                 self.hc_count = 4
                 self.hidden_size = 16
                 self.input_mix_weight_down = nn.Linear(
@@ -339,6 +340,7 @@ class TestSm70W8A16Dense(CustomTestCase):
             return torch.zeros((x.shape[0], hs), dtype=torch.float16)
 
         residual = SimpleNamespace(
+            _sm70_pair_sharded=False,
             hc_count=2,
             hidden_size=4,
             params_dtype=torch.float16,
