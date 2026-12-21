@@ -21,8 +21,10 @@ from sglang.kernels.ops.communication.ring4_all_reduce import (
 )
 from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from sglang.srt.distributed.device_communicators.ring4_utils import (
+    RING4_CANDIDATES,
     ring4_partners,
     ring4_region_for_bytes,
+    ring4_winner,
     ring4_workspace_regions,
 )
 from sglang.srt.environ import envs
@@ -56,6 +58,8 @@ class Ring4AllReduce:
         assert dist.get_backend(group) != dist.Backend.NCCL
         self.num_blocks = envs.SGLANG_RING4_NUM_BLOCKS.get()
         self.use_register_cache = envs.SGLANG_RING4_USE_REGISTER_CACHE.get()
+        self.autotune = envs.SGLANG_RING4_AUTOTUNE.get() and self.use_register_cache
+        self.tuned = {}
         self.optimize_sync = envs.SGLANG_RING4_OPT_SYNC.get()
         self.tagged_packets = envs.SGLANG_RING4_USE_TAGGED_PACKETS.get()
         self.overlap_down = envs.SGLANG_V100_MOE_DOWN_RING4_OVERLAP.get()
@@ -65,7 +69,7 @@ class Ring4AllReduce:
         if max_size is not None:
             self.max_size = min(self.max_size, max_size)
         self.workspace_regions = ring4_workspace_regions(
-            self.max_size, self.num_blocks, self.tagged_packets
+            self.max_size, self.num_blocks, self.tagged_packets, autotune=self.autotune
         )
         last_region = self.workspace_regions[-1]
         workspace_size = last_region.offset + last_region.size_bytes
@@ -86,6 +90,7 @@ class Ring4AllReduce:
             self.tagged_packets,
             self.workspace_regions,
             self.overlap_down,
+            self.autotune,
             use_hc_pair,
         )
         # Diverging between one full and two split calls would desynchronize
@@ -118,14 +123,20 @@ class Ring4AllReduce:
                 # Separate double buffers and counters from both Ring4 geometries.
                 hc_offset = (workspace_size + 127) & ~127
                 workspace_size = hc_offset + get_hc_pair_module().workspace_size()
-            for region in self.workspace_regions:
-                for tiles in (0, 1, 4) if self.use_register_cache else (0,):
-                    get_ring4_all_reduce_module(
-                        region.num_blocks,
-                        tiles,
-                        self.optimize_sync,
-                        self.tagged_packets,
-                    )
+            variants = {
+                (region.num_blocks, tiles)
+                for region in self.workspace_regions
+                if not self.autotune or region.num_blocks in (4, 16)
+                for tiles in ((0, 1, 4) if self.use_register_cache else (0,))
+            }
+            if self.autotune:
+                for size, choices in RING4_CANDIDATES.items():
+                    if size <= self.max_size:
+                        variants.update(choices)
+            for blocks, tiles in sorted(variants):
+                get_ring4_all_reduce_module(
+                    blocks, tiles, self.optimize_sync, self.tagged_packets
+                )
         except Exception as exc:
             error = repr(exc)
         errors = [None] * self.world_size
@@ -133,6 +144,8 @@ class Ring4AllReduce:
         if any(item is not None for item in errors):
             raise RuntimeError(f"Ring4 JIT compilation failed: {errors}")
         self._init_workspace(workspace_size)
+        if self.autotune:
+            self._tune()
         if use_hc_pair:
             self.hc_pair_workspace = (
                 self._allocation.value + hc_offset,
@@ -252,12 +265,72 @@ class Ring4AllReduce:
             and input.data_ptr() % 16 == 0
         )
 
+    @torch.inference_mode()
+    def _tune(self):
+        """Capture once per candidate, then choose the same winner on every rank."""
+        regions = {r.num_blocks: r for r in self.workspace_regions}
+        stream = torch.cuda.Stream(device=self.device)
+        with torch.cuda.device(self.device), torch.cuda.stream(stream):
+            for size, choices in RING4_CANDIDATES.items():
+                if size > self.max_size:
+                    continue
+                x = torch.full(
+                    (size // 2,), self.rank + 1, device=self.device, dtype=torch.float16
+                )
+                out = torch.empty_like(x)
+                graphs = []
+                for blocks, tiles in choices:
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=stream):
+                        for _ in range(16):
+                            self._launch(x, out, regions[blocks], tiles)
+                    graphs.append(graph)
+                samples = [[] for _ in choices]
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                valid = True
+                for iteration in range(6):
+                    for offset in range(len(graphs)):
+                        i = (offset + iteration) % len(graphs)
+                        # Warm up and align peers before starting the timer.
+                        graphs[i].replay()
+                        start.record()
+                        graphs[i].replay()
+                        end.record()
+                        end.synchronize()
+                        if iteration:
+                            samples[i].append(start.elapsed_time(end) * 1000 / 16)
+                        else:
+                            valid &= bool((out == 10).all().item())
+                results = [None] * self.world_size
+                dist.all_gather_object(results, (valid, samples), group=self.group)
+                if not all(ok for ok, _ in results):
+                    raise RuntimeError(
+                        f"Ring4 autotune failed verification for {size} bytes"
+                    )
+                winner, scores = ring4_winner([times for _, times in results])
+                blocks, tiles = choices[winner]
+                self.tuned[size] = (regions[blocks], tiles)
+                if self.rank == 0:
+                    logger.info(
+                        "Ring4 autotune bytes=%d blocks=%d tiles=%d median_us=%s",
+                        size,
+                        blocks,
+                        tiles,
+                        dict(zip(choices, scores)),
+                    )
+
     def custom_all_reduce(
         self, input: torch.Tensor, *, output: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        region = ring4_region_for_bytes(
-            self.workspace_regions, input.numel() * input.element_size()
-        )
+        size = input.numel() * input.element_size()
+        choice = self.tuned.get(size)
+        if choice is not None:
+            return self._launch(input, output, *choice)
+        region = ring4_region_for_bytes(self.workspace_regions, size)
+        return self._launch(input, output, region)
+
+    def _launch(self, input, output, region, tiles=None):
         return ring4_all_reduce(
             input,
             self._allocation.value + region.offset,
@@ -269,6 +342,7 @@ class Ring4AllReduce:
             self.optimize_sync,
             self.tagged_packets,
             output=output,
+            register_tiles=tiles,
         )
 
     @contextmanager

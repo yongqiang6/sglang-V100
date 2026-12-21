@@ -4,7 +4,9 @@ import itertools
 import unittest
 
 from sglang.srt.distributed.device_communicators.ring4_utils import (
+    RING4_CANDIDATES,
     ring4_partners,
+    ring4_winner,
     ring4_region_for_bytes,
     ring4_workspace_regions,
     ring4_workspace_size,
@@ -90,6 +92,37 @@ class TestRing4Topology(CustomTestCase):
                 # A small communicator must not allocate or precompile a large lane.
                 self.assertEqual(len(regions), 1 if cap <= 32768 else 2)
                 self.assertEqual(ring4_region_for_bytes(regions, cap).max_bytes, cap)
+
+    def test_autotune_isolates_cta_ownership_and_preserves_auto_fallback(self):
+        for cap in (16, 5120, 32784, 81920, 131072, 262144):
+            for tagged in (False, True):
+                regions = ring4_workspace_regions(cap, 4, tagged, autotune=True)
+                baseline = ring4_workspace_regions(cap, 0, tagged)
+                self.assertEqual(regions[: len(baseline)], baseline)
+                by_blocks = {r.num_blocks: r for r in regions}
+                self.assertEqual(len(by_blocks), len(regions))
+                end = 0
+                for region in regions:
+                    self.assertGreaterEqual(region.offset, end)
+                    self.assertEqual(region.offset % 128, 0)
+                    end = region.offset + region.size_bytes
+                for size, choices in RING4_CANDIDATES.items():
+                    if size > cap:
+                        continue
+                    for blocks, tiles in choices:
+                        self.assertLessEqual(size, by_blocks[blocks].max_bytes)
+                        self.assertLessEqual(size, blocks * tiles * 128 * 16)
+                        self.assertIn(tiles, (1, 2, 3, 4))
+
+    def test_autotune_scores_slowest_rank_before_median(self):
+        times = [
+            [[12, 2, 2], [6, 6, 6]],
+            [[2, 14, 2], [6, 6, 6]],
+            [[2, 2, 13], [6, 6, 7]],
+            [[2, 2, 2], [6, 6, 6]],
+        ]
+        self.assertEqual(ring4_winner(times), (1, [13, 6]))
+        self.assertEqual(ring4_winner([[[4], [4]]] * 4), (0, [4, 4]))
 
     def test_fixed_geometry_preserves_the_existing_workspace_layout(self):
         """The auto sentinel must leave explicit CTA overrides and offsets intact."""

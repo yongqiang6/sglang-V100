@@ -323,22 +323,27 @@ def test_custom_all_reduce_eager_plan_follows_config() -> None:
 
 
 @pytest.mark.parametrize(
-    "num_blocks,use_register_cache,optimize_sync,tagged_packets",
+    "num_blocks,use_register_cache,optimize_sync,tagged_packets,autotune",
     [
-        (4, False, False, False),
-        (4, False, True, False),
-        (4, True, True, False),
-        (1, True, True, False),
-        (4, True, True, True),
-        (1, True, True, True),
-        (0, True, True, False),
-        (0, False, False, False),
-        (0, True, True, True),
+        (4, False, False, False, False),
+        (4, False, True, False, False),
+        (4, True, True, False, False),
+        (1, True, True, False, False),
+        (4, True, True, True, False),
+        (1, True, True, True, False),
+        (0, True, True, False, False),
+        (0, False, False, False, False),
+        (0, True, True, True, False),
+        (0, True, True, False, True),
     ],
 )
 @torch.inference_mode()
 def test_ring4_neighbor_only_graph_switching(
-    num_blocks: int, use_register_cache: bool, optimize_sync: bool, tagged_packets: bool
+    num_blocks: int,
+    use_register_cache: bool,
+    optimize_sync: bool,
+    tagged_packets: bool,
+    autotune: bool,
 ) -> None:
     """Graph changes, odd collective counts and zero/non-finite data reuse inboxes."""
     if int(os.environ.get("WORLD_SIZE", "0")) != 4:
@@ -354,6 +359,7 @@ def test_ring4_neighbor_only_graph_switching(
         envs.SGLANG_RING4_ORDER.override("0,1,2,3"),
         envs.SGLANG_RING4_MAX_BYTES.override(128 * 1024),
         envs.SGLANG_RING4_NUM_BLOCKS.override(num_blocks),
+        envs.SGLANG_RING4_AUTOTUNE.override(autotune),
         envs.SGLANG_RING4_USE_REGISTER_CACHE.override(use_register_cache),
         envs.SGLANG_RING4_OPT_SYNC.override(optimize_sync),
         envs.SGLANG_RING4_USE_TAGGED_PACKETS.override(tagged_packets),
@@ -376,6 +382,9 @@ def test_ring4_neighbor_only_graph_switching(
             (81920, 5),
             (131072, 1),
         ]
+        if autotune:
+            assert set(comm.tuned) == {5120, 20480, 40960, 61440, 81920, 122880}
+            shapes.extend([(40960, 3), (61440, 2), (122880, 1)])
         for nbytes, calls in shapes:
             inp = torch.full(
                 (nbytes // 2,), comm.rank + 1, dtype=torch.float16, device=device

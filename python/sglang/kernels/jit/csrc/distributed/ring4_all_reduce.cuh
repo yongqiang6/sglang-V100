@@ -92,7 +92,7 @@ SGL_DEVICE void ring4_all_reduce_registers(
     Ring4Workspace<kBlocks> second_peer,
     uint32_t num_vecs,
     uint32_t sequence) {
-  static_assert(kRegisterTiles == 1 || kRegisterTiles == 4);
+  static_assert(kRegisterTiles >= 1 && kRegisterTiles <= 4);
   using HalfVec = device::AlignedVector<half, 8>;
   using FloatVec = device::AlignedVector<float, 4>;
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -226,7 +226,7 @@ namespace sglang {
 template <uint32_t kBlocks, uint32_t kRegisterTiles = 0, bool kOptimizeSync = true, bool kTagged = false>
 struct Ring4AllReduceKernel {
   static_assert(kBlocks >= 1 && kBlocks <= 16);
-  static_assert(kRegisterTiles == 0 || kRegisterTiles == 1 || kRegisterTiles == 4);
+  static_assert(kRegisterTiles <= 4);
 
   /// Inputs/outputs are flattened views; workspace pointers remain graph-stable.
   static void

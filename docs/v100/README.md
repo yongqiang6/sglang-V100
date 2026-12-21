@@ -601,6 +601,19 @@ decode work ran Qwen3.8 Flash Next at about 38 tok/s with MTP (accept length
 server was reported at about 65 tok/s single-stream (MTP 3 steps / 4 draft
 tokens, `NCCL_P2P_LEVEL=NVL`, so NCCL all-reduces went through host memory).
 
+### Ring4 startup tuning (experimental)
+
+With `SGLANG_ENABLE_RING4_ALL_REDUCE=1`, set `SGLANG_RING4_AUTOTUNE=1` on all
+four ranks to benchmark CTA counts and register tiles during initialization.
+This defaults to off and requires `SGLANG_RING4_USE_REGISTER_CACHE=1` (default).
+It overrides `SGLANG_RING4_NUM_BLOCKS` and adds JIT startup time and separate
+workspace regions per CTA count.
+
+For 5, 20, 40, 60, 80 and 120 KiB messages within the configured byte cap,
+rank 0 logs the median of the slowest rank's time per round and the winning
+configuration. Other sizes use 4 CTAs through 32 KiB and 16 above it.
+The selection lasts for the communicator's lifetime.
+
 ### Direct HC pair exchange (experimental)
 
 Enable all three flags before loading the model on every rank.

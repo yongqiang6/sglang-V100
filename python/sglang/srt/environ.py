@@ -1410,6 +1410,8 @@ class Envs:
     # 0 selects 4 CTAs through 32 KiB and 16 above, with disjoint workspaces.
     # 1..16 retains the fixed geometry; changing either mode needs a restart.
     SGLANG_RING4_NUM_BLOCKS = EnvInt(4)
+    # Benchmark common TP4 shapes at initialization, overriding NUM_BLOCKS.
+    SGLANG_RING4_AUTOTUNE = EnvBool(False)
     SGLANG_RING4_USE_REGISTER_CACHE = EnvBool(True)
     SGLANG_RING4_OPT_SYNC = EnvBool(True)
     # Experimental data+sequence packets; doubles wire bytes to remove CTA waits.

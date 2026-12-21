@@ -20,8 +20,8 @@ def get_ring4_all_reduce_module(
 ):
     if not 1 <= num_blocks <= 16:
         raise ValueError("Ring4 needs between one and sixteen blocks")
-    if register_tiles not in (0, 1, 4):
-        raise ValueError("Ring4 register tiles must be zero, one or four")
+    if register_tiles not in (0, 1, 2, 3, 4):
+        raise ValueError("Ring4 register tiles must be between zero and four")
     return load_jit(
         "ring4_all_reduce",
         str(num_blocks),
@@ -62,6 +62,7 @@ def ring4_all_reduce(
     tagged_packets: bool = False,
     *,
     output: torch.Tensor | None = None,
+    register_tiles: int | None = None,
 ) -> torch.Tensor:
     """Sum four FP16 inputs using only the two supplied NVLink neighbor mappings.
 
@@ -75,11 +76,12 @@ def ring4_all_reduce(
         output = torch.empty_like(input)
     elif output.shape != input.shape or not output.is_contiguous():
         raise ValueError("Ring4 output must be contiguous and match input shape")
-    register_tiles = (
-        _ring4_register_tiles(input.numel() * input.element_size(), num_blocks)
-        if use_register_cache
-        else 0
-    )
+    if not use_register_cache:
+        register_tiles = 0
+    elif register_tiles is None:
+        register_tiles = _ring4_register_tiles(
+            input.numel() * input.element_size(), num_blocks
+        )
     get_ring4_all_reduce_module(
         num_blocks, register_tiles, optimize_sync, tagged_packets
     ).all_reduce(

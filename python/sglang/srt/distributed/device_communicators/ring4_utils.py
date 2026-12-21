@@ -1,5 +1,6 @@
 """GPU-independent layout and topology rules for the four-rank ring collective."""
 
+from statistics import median
 from typing import NamedTuple, Sequence
 
 
@@ -42,8 +43,33 @@ class Ring4WorkspaceRegion(NamedTuple):
     size_bytes: int
 
 
+# Exact FP16 message sizes. The first choice is the existing 4/16-CTA
+# auto policy, retained on ties. Each tile covers 128 threads x 16 bytes.
+RING4_CANDIDATES = {
+    5120: ((4, 1), (2, 2)),
+    20480: ((4, 4), (4, 3), (8, 2)),
+    40960: ((16, 4), (8, 3), (12, 2), (16, 2)),
+    61440: ((16, 4), (8, 4), (16, 2)),
+    81920: ((16, 4), (12, 4), (16, 3)),
+    122880: ((16, 4), (15, 4)),
+}
+
+
+def ring4_winner(rank_times):
+    """Return the index and latency of each candidate (rank, candidate, round)."""
+    scores = [
+        median(max(step) for step in zip(*rounds))
+        for rounds in zip(*rank_times)
+    ]
+    return min(range(len(scores)), key=scores.__getitem__), scores
+
+
 def ring4_workspace_regions(
-    max_bytes: int, num_blocks: int = 4, tagged_packets: bool = False
+    max_bytes: int,
+    num_blocks: int = 4,
+    tagged_packets: bool = False,
+    *,
+    autotune: bool = False,
 ) -> tuple[Ring4WorkspaceRegion, ...]:
     """Plan fixed geometry, or 4/16-CTA regions for the opt-in zero/auto mode.
 
@@ -52,13 +78,22 @@ def ring4_workspace_regions(
     payloads AND counters: differently sized graphs may advance at different
     rates across ranks, so changing geometry on a shared inbox is unsafe.
     """
-    if num_blocks == 0:
+    if num_blocks == 0 or autotune:
         small_cap = min(max_bytes, 32 * 1024)
         geometries = [(small_cap, 4)]
         if max_bytes > small_cap:
             geometries.append((max_bytes, 16))
     else:
         geometries = [(max_bytes, num_blocks)]
+    if autotune:
+        # Append candidates after the auto regions so first-match lookup
+        # still selects the legacy policy for every untuned message.
+        caps = {blocks: cap for cap, blocks in geometries}
+        for size, choices in RING4_CANDIDATES.items():
+            if size <= max_bytes:
+                for blocks, _ in choices:
+                    caps[blocks] = max(caps.get(blocks, 0), size)
+        geometries = [(cap, blocks) for blocks, cap in caps.items()]
     regions = []
     end = 0
     for capacity, blocks in geometries:
