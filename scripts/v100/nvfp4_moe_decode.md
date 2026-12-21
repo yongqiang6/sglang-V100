@@ -92,3 +92,24 @@ export SGLANG_V100_NVFP4_MOE_HALF_PARTIALS=0
 ```
 
 用户随后确认，实际输出 tok/s 没有感知到明显下降。目前只能确认 profile 中归约区间变长，尚未确认真实的单流吞吐回归；也尚未证明是 profiler 额外开销导致。先保留稳定配置，使用同一请求、上下文、MTP 和 graph 配置，重复测量不启用 profiler 的输出 tok/s、TPOT 和 MTP 接受长度。若量化结果确认实际变慢，再运行 Ring4/NCCL probe 和四 rank 时序排查。不要仅凭 kernel 累计时间继续切换 MoE token 上限或 CTA 自动模式。
+
+## TP4 Gate/up 同专家配对实验
+
+在进程启动和 CUDA Graph 捕获前设置 `SGLANG_V100_NVFP4_MOE_PAIRED_GATE=1`。
+默认关闭。TP4 对齐的 fused 路径在 5–64 行时用一个 CTA 对所有路由做计数排序，
+同专家每两条路由共享权重读取和反量化，奇数尾项单独计算。每条路由按原位置写回，
+down 仍按原顺序求和。1–4 行、非对齐输入和 HALF_PARTIALS 路径保持原实现。
+规划缓冲占用 `4 * (5 * M * 10 + 1)` 字节。关闭开关并重新捕获即可回退。
+
+从仓库根目录运行以下命令。第一条可在 SM70+ 验证图回放，第二条仅在 V100 上计时。
+
+```bash
+PYTHONPATH=python python3 scripts/v100/bench_paired_gate.py --iterations 0
+PYTHONPATH=python python3 scripts/v100/bench_paired_gate.py --rows 4 8 16 24 32 48 64 --iterations 100
+```
+
+每轮交替 A/B 顺序，计时前清刷 L2。输出为完整 MoE 图回放中位耗时（微秒），
+包含规划和 down。speedup 大于 1 表示配对方案更快。4 行为相同路径的噪声对照。
+unique 按专家编号循环分配，超过 512 条路由后会重复。random 使用随机 top-10，
+shared 让所有行共享同一组专家并插入无效路由。pairs 是成功配对的组数。
+这些是合成分布。实际启用前需按真实 verify 行数和专家重复率复测，并核对接受长度与 cycle。

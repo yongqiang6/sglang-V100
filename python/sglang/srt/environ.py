@@ -1275,6 +1275,7 @@ class Envs:
     # NVFP4 MoE decode kernel for Qwen3.8 Flash Next's TP4 shape; built under
     # SGLANG_V100_DECODE_CUDA_BUILD_DIR. Off falls back to Marlin.
     SGLANG_V100_NVFP4_MOE_DECODE = EnvBool(True)
+    SGLANG_V100_NVFP4_MOE_PAIRED_GATE = EnvBool(False)
     # Actual input token rows, including MTP verify and graph padding.
     # Lower the cap (e.g. 7) to compare batched verify against Marlin.
     SGLANG_V100_NVFP4_MOE_DECODE_MAX_TOKENS = EnvInt(64)

@@ -127,5 +127,26 @@ def test_compact_partials_reject_misaligned_output(weights):
         native.decode(*args)
 
 
+@pytest.mark.parametrize("tokens", [5, 24, 64])
+@torch.inference_mode()
+def test_paired_gate_bitwise(weights, tokens):
+    inputs = make_inputs(tokens, weights, inactive_routes=True)
+    ids = inputs[-2]
+    ids[:, :2] = 511
+    ids[0, 0] = -1
+    native = sm70._load_ops()
+    routes = ids.numel()
+    pre = torch.empty((routes, 320), device=ids.device, dtype=torch.float32)
+    empty = torch.empty(0, device=ids.device, dtype=torch.float16)
+    scratch = torch.empty(5 * routes + 1, device=ids.device, dtype=torch.int32)
+    ref, out = torch.empty_like(inputs[0]), torch.empty_like(inputs[0])
+    paired = torch.empty_like(pre)
+    native.decode(*inputs, pre, empty, empty, ref)
+    native.decode(*inputs, paired, scratch, empty, out)
+    valid = ((ids >= 0) & (ids < 512)).flatten()
+    assert torch.equal(pre.view(torch.int32)[valid], paired.view(torch.int32)[valid])
+    assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

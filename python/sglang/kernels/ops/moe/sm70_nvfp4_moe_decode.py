@@ -184,7 +184,11 @@ def sm70_nvfp4_moe_decode(
             dtype=torch.float32,
             device=device,
         )
-        activated = torch.empty((0,), dtype=torch.float16, device=device)
+        if hidden_states.shape[0] > 4 and envs.SGLANG_V100_NVFP4_MOE_PAIRED_GATE.get():
+            # One int4 task and one sorted index per route, plus the task count.
+            activated = torch.empty(5 * num_routes + 1, dtype=torch.int32, device=device)
+        else:
+            activated = torch.empty((0,), dtype=torch.float16, device=device)
         down_partials = torch.empty((0,), dtype=torch.float32, device=device)
     else:
         gate_up_partials = torch.empty(

@@ -891,25 +891,37 @@ constexpr int64_t kW2ExpertWords =
     static_cast<int64_t>(kIntermediate / 16) * (kHidden * 2);
 constexpr int kSmemPad = 4;
 
-__global__ void __launch_bounds__(128, 1)
+}  // namespace ep4
+
+namespace paired {
+using vec::kGateThreads;
+using vec::kGroupsPerSplit1;
+using vec::kSmemPad;
+
+// One thread per expert. Route order within an expert does not affect the
+// result: each accumulator writes its original route for the fixed down fold.
+template <int Experts>
+__global__ void __launch_bounds__(Experts, 1)
 build_sorted_and_pairs_kernel(const int* __restrict__ topk_ids,
                               int num_routes,
                               int* __restrict__ sorted_routes,
                               int4* __restrict__ pair_tasks,
                               int* __restrict__ d_num_pairs) {
-  const int tid = threadIdx.x;  // 0..127
-  const int warp = tid >> 5;    // 0..3
+  constexpr int kWarps = Experts / 32;
+  static_assert(Experts % 32 == 0 && kWarps <= 32);
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
   const int lane = tid & 31;
-  __shared__ int s_cnt[kExperts];
-  __shared__ int s_pos[kExperts];
-  __shared__ int s_wsum[4];
-  __shared__ int s_wpsum[4];
+  __shared__ int s_cnt[Experts];
+  __shared__ int s_pos[Experts];
+  __shared__ int s_wsum[kWarps];
+  __shared__ int s_wpsum[kWarps];
 
   s_cnt[tid] = 0;
   __syncthreads();
-  for (int r = tid; r < num_routes; r += kExperts) {
+  for (int r = tid; r < num_routes; r += Experts) {
     const int e = topk_ids[r];
-    if (static_cast<unsigned>(e) < kExperts) atomicAdd(&s_cnt[e], 1);
+    if (static_cast<unsigned>(e) < Experts) atomicAdd(&s_cnt[e], 1);
   }
   __syncthreads();
 
@@ -932,10 +944,10 @@ build_sorted_and_pairs_kernel(const int* __restrict__ topk_ids,
   }
   __syncthreads();
   if (warp == 0) {
-    int ws = (lane < 4) ? s_wsum[lane] : 0;
-    int wp = (lane < 4) ? s_wpsum[lane] : 0;
+    int ws = (lane < kWarps) ? s_wsum[lane] : 0;
+    int wp = (lane < kWarps) ? s_wpsum[lane] : 0;
 #pragma unroll
-    for (int off = 1; off < 4; off <<= 1) {
+    for (int off = 1; off < kWarps; off <<= 1) {
       const int ys = __shfl_up_sync(0xffffffffu, ws, off);
       const int yp = __shfl_up_sync(0xffffffffu, wp, off);
       if (lane >= off) {
@@ -943,7 +955,7 @@ build_sorted_and_pairs_kernel(const int* __restrict__ topk_ids,
         wp += yp;
       }
     }
-    if (lane < 4) {
+    if (lane < kWarps) {
       s_wsum[lane] = ws;
       s_wpsum[lane] = wp;
     }
@@ -952,12 +964,12 @@ build_sorted_and_pairs_kernel(const int* __restrict__ topk_ids,
   const int base_off = (warp > 0 ? s_wsum[warp - 1] : 0) + (v - cnt);
   const int base_poff = (warp > 0 ? s_wpsum[warp - 1] : 0) + (pv - pcnt);
   s_pos[tid] = base_off;
-  if (tid == kExperts - 1) d_num_pairs[0] = s_wpsum[3];
+  if (tid == Experts - 1) d_num_pairs[0] = s_wpsum[kWarps - 1];
   __syncthreads();
 
-  for (int r = tid; r < num_routes; r += kExperts) {
+  for (int r = tid; r < num_routes; r += Experts) {
     const int e = topk_ids[r];
-    if (static_cast<unsigned>(e) < kExperts) {
+    if (static_cast<unsigned>(e) < Experts) {
       const int dst = atomicAdd(&s_pos[e], 1);
       sorted_routes[dst] = r;
     }
@@ -974,7 +986,8 @@ build_sorted_and_pairs_kernel(const int* __restrict__ topk_ids,
   }
 }
 
-template <int MINB>
+// TP4 packs one 64-column tile, EP4 interleaves four per Marlin tile.
+template <int MINB, int Width, int Subtiles>
 __global__ void __launch_bounds__(kGateThreads, MINB)
 gate_up_paired_kernel(const __half* __restrict__ input,
                       const uint32_t* __restrict__ weight,
@@ -983,10 +996,12 @@ gate_up_paired_kernel(const __half* __restrict__ input,
                       const int4* __restrict__ pair_tasks,
                       const int* __restrict__ d_num_pairs,
                       float* __restrict__ pre_act) {
+  constexpr int Tiles = Width / 64;
+  constexpr int64_t WeightWords = (kHidden / 16) * (Width * 2);
   const int bid = static_cast<int>(blockIdx.x);
-  const int task_idx = bid / kNTiles;
+  const int task_idx = bid / Tiles;
   if (task_idx >= d_num_pairs[0]) return;
-  const int n_tile = bid - task_idx * kNTiles;
+  const int n_tile = bid - task_idx * Tiles;
   const int4 task = pair_tasks[task_idx];
   const int expert = task.x;
   const int r0 = task.y;
@@ -999,14 +1014,14 @@ gate_up_paired_kernel(const __half* __restrict__ input,
   const int qword = threadIdx.x & 7;
   const int split = threadIdx.x >> 3;
   const int group0 = split * kGroupsPerSplit1;
-  const int gnt = n_tile >> 2;
-  const int st = n_tile & 3;
-  const uint32_t* wp = weight + static_cast<int64_t>(expert) * kW13ExpertWords +
-                       static_cast<int64_t>(group0) * (kGateUp * 2) +
-                       gnt * 512 + qword * 4 + st;
+  const int gnt = n_tile / Subtiles;
+  const int st = n_tile % Subtiles;
+  const uint32_t* wp = weight + static_cast<int64_t>(expert) * WeightWords +
+                       static_cast<int64_t>(group0) * (Width * 2) +
+                       (gnt * 128 + qword) * Subtiles + st;
   const uint8_t* sp = scales + static_cast<int64_t>(expert) *
-                                   (kHidden / kGroupSize) * kGateUp +
-                      static_cast<int64_t>(group0) * kGateUp +
+                                   (kHidden / kGroupSize) * Width +
+                      static_cast<int64_t>(group0) * Width +
                       n_tile * 64 + qword * 8;
   const __half* xp0 = input + static_cast<int64_t>(r0 / kTopK) * kHidden +
                       group0 * kGroupSize;
@@ -1025,7 +1040,7 @@ gate_up_paired_kernel(const __half* __restrict__ input,
   for (int g = 0; g < kGroupsPerSplit1; ++g) {
     half2 sc[4];
     {
-      const uint2 raw = *reinterpret_cast<const uint2*>(sp + g * kGateUp);
+      const uint2 raw = *reinterpret_cast<const uint2*>(sp + g * Width);
       vec::expand_scales8(raw.x, raw.y, sc);
     }
     uint32_t xr0[8], xr1[8];
@@ -1043,7 +1058,7 @@ gate_up_paired_kernel(const __half* __restrict__ input,
     }
 #pragma unroll
     for (int r = 0; r < kGroupSize; ++r) {
-      const uint32_t w = __ldg(wp + g * (kGateUp * 2) + r * 32);
+      const uint32_t w = __ldg(wp + g * (Width * 2) + r * 8 * Subtiles);
       half2 v[4], sv[4];
       dequant_fp4x8(w, v);
 #pragma unroll
@@ -1074,7 +1089,7 @@ gate_up_paired_kernel(const __half* __restrict__ input,
     float sum = 0.0f;
 #pragma unroll
     for (int s = 0; s < kSplitK; ++s) sum += part_s[s * kStride + threadIdx.x];
-    pre_act[static_cast<int64_t>(r0) * kGateUp + n_tile * 64 + threadIdx.x] =
+    pre_act[static_cast<int64_t>(r0) * Width + n_tile * 64 + threadIdx.x] =
         sum * global;
   }
   if (has2) {
@@ -1093,12 +1108,15 @@ gate_up_paired_kernel(const __half* __restrict__ input,
       float sum = 0.0f;
 #pragma unroll
       for (int s = 0; s < kSplitK; ++s) sum += part_s[s * kStride + threadIdx.x];
-      pre_act[static_cast<int64_t>(r1) * kGateUp + n_tile * 64 + threadIdx.x] =
+      pre_act[static_cast<int64_t>(r1) * Width + n_tile * 64 + threadIdx.x] =
           sum * global;
     }
   }
 }
 
+}  // namespace paired
+
+namespace ep4 {
 // 100%-active compact-route 20-split down kernel for EP4 (I=640 -> 40 groups
 // = 20 splits x 2 groups = 32 K-elements/split). Every thread is active on
 // every local route (~2.5 routes/token avg), with a single 20-split SMEM fold.
@@ -1427,18 +1445,28 @@ void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
   float* pre = gate_up_partials.data_ptr<float>();
   auto* out = reinterpret_cast<__half*>(output.data_ptr<at::Half>());
 
-  // Gate/up: CTA = (route, 64-column n_tile) x all 40 splits. From five rows
-  // on, CTAs visit routes in expert order so duplicate experts stream
-  // through L2 together; below that every CTA is resident at once anyway.
-  // The in-kernel expert sort keeps one route per thread for at most
-  // kMaxRoutes routes; unsorted routes would leave pre-activations unset.
-  TORCH_CHECK(num_routes <= vec::kMaxRoutes,
-              "fused MoE decode supports at most 64 rows");
-  const int k1_sorted = batch_size <= 4 ? 0 : 1;
-  vec::gate_up_fused_kernel<3>
-      <<<num_routes * vec::kNTiles, vec::kGateThreads, 0, stream>>>(
-          x, w13p, s13p, w13_global.data_ptr<float>(), ids, num_routes, pre,
-          k1_sorted);
+  // The fused path has no activation buffer. An optional int32 workspace
+  // in that slot requests a single device-side sort and two routes per CTA.
+  if (activated.scalar_type() == at::kInt && batch_size > 4) {
+    TORCH_CHECK(activated.device() == input.device() && activated.is_contiguous() &&
+                    aligned_to(activated.data_ptr(), 16) &&
+                    activated.numel() >= 5 * num_routes + 1,
+                "paired gate/up needs aligned int32 workspace");
+    int* scratch = activated.data_ptr<int>();
+    auto* tasks = reinterpret_cast<int4*>(scratch);
+    int* routes = scratch + 4 * num_routes;
+    int* count = routes + num_routes;
+    paired::build_sorted_and_pairs_kernel<kExperts>
+        <<<1, kExperts, 0, stream>>>(ids, num_routes, routes, tasks, count);
+    paired::gate_up_paired_kernel<3, kGateUp, 1>
+        <<<num_routes * vec::kNTiles, vec::kGateThreads, 0, stream>>>(
+            x, w13p, s13p, w13_global.data_ptr<float>(), tasks, count, pre);
+  } else {
+    vec::gate_up_fused_kernel<3>
+        <<<num_routes * vec::kNTiles, vec::kGateThreads, 0, stream>>>(
+            x, w13p, s13p, w13_global.data_ptr<float>(), ids, num_routes, pre,
+            batch_size > 4);
+  }
   // Down: CTA = (token, column tile) x all 10 routes x 5 splits. Tile-major
   // order keeps every token's CTA for one tile resident together.
   const float* g2 = w2_global.data_ptr<float>();
@@ -1531,9 +1559,10 @@ void decode_ep4(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
   int* sorted_routes = sc + max_pairs * 4;
   int* d_num_pairs = sorted_routes + num_routes;
 
-  ep4::build_sorted_and_pairs_kernel<<<1, ep4::kExperts, 0, stream>>>(
+  paired::build_sorted_and_pairs_kernel<ep4::kExperts>
+      <<<1, ep4::kExperts, 0, stream>>>(
       ids, num_routes, sorted_routes, pair_tasks, d_num_pairs);
-  ep4::gate_up_paired_kernel<3>
+  paired::gate_up_paired_kernel<3, ep4::kGateUp, 4>
       <<<max_pairs * ep4::kNTiles, ep4::kGateThreads, 0, stream>>>(
           x, w13p, s13p, w13_global.data_ptr<float>(), pair_tasks, d_num_pairs,
           pre);
