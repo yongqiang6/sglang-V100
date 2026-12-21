@@ -1379,6 +1379,7 @@ void decode_legacy(    torch::Tensor input,
 }
 
 
+template <bool GateOnly = false>
 void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
             torch::Tensor w13_scales, torch::Tensor w2_scales,
             torch::Tensor w13_global, torch::Tensor w2_global,
@@ -1402,6 +1403,7 @@ void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
       aligned_to(w2_scales.data_ptr(), 8) &&
       aligned_to(gate_up_partials.data_ptr(), 16);
   if (!vector_ok) {
+    TORCH_CHECK(!GateOnly, "split decode requires aligned fused operands");
     TORCH_CHECK(legacy_scratch,
                 "unaligned operands need the legacy scratch buffers");
     decode_legacy(input, w13, w2, w13_scales, w2_scales, w13_global, w2_global,
@@ -1467,6 +1469,10 @@ void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
             x, w13p, s13p, w13_global.data_ptr<float>(), ids, num_routes, pre,
             batch_size > 4);
   }
+  if constexpr (GateOnly) {
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   // Down: CTA = (token, column tile) x all 10 routes x 5 splits. Tile-major
   // order keeps every token's CTA for one tile resident together.
   const float* g2 = w2_global.data_ptr<float>();
@@ -1486,6 +1492,38 @@ void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
     MOE_VEC_LAUNCH_DOWN(256, 2, 2, 1, true);   // 10*M CTAs x 800 threads
   }
 #undef MOE_VEC_LAUNCH_DOWN
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Each slice uses the full-batch M>4 specialization, including the same
+// split reduction order. Row slicing does not change Marlin weight offsets.
+void down_rows(torch::Tensor pre, torch::Tensor w2, torch::Tensor scales,
+               torch::Tensor global, torch::Tensor ids, torch::Tensor weights,
+               torch::Tensor output) {
+  const int64_t rows = output.size(0);
+  TORCH_CHECK(output.is_cuda() && output.is_contiguous() && rows >= 1 &&
+                  rows <= kMaxTokens && output.numel() == rows * kHidden,
+              "invalid Down output");
+  for (const auto& t : {pre, w2, scales, global, ids, weights}) {
+    TORCH_CHECK(t.device() == output.device() && t.is_contiguous(),
+                "Down inputs must be contiguous on the output device");
+  }
+  TORCH_CHECK(pre.numel() == rows * kTopK * kGateUp &&
+                  ids.numel() == rows * kTopK && weights.numel() == ids.numel() &&
+                  global.numel() == kExperts &&
+                  w2.numel() == kExperts * vec::kW2ExpertWords &&
+                  scales.numel() == kExperts * (kIntermediate / kGroupSize) * kHidden &&
+                  scales.element_size() == 1 && aligned_to(scales.data_ptr(), 8) &&
+                  aligned_to(w2.data_ptr(), 16) && aligned_to(pre.data_ptr(), 16),
+              "invalid TP4 Down slice");
+  const at::cuda::OptionalCUDAGuard guard(device_of(output));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(output.get_device());
+  vec::down_fused_kernel<256, 2, 2, 1, true>
+      <<<rows * (kHidden / 256), vec::kRouteSplits * 16, 0, stream>>>(
+          pre.data_ptr<float>(), reinterpret_cast<const uint32_t*>(w2.data_ptr<int>()),
+          reinterpret_cast<const uint8_t*>(scales.data_ptr()), global.data_ptr<float>(),
+          ids.data_ptr<int>(), weights.data_ptr<float>(), static_cast<int>(rows),
+          reinterpret_cast<__half*>(output.data_ptr<at::Half>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1585,7 +1623,9 @@ void decode_ep4(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
 }  // namespace sm70_nvfp4_moe
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("decode", &sm70_nvfp4_moe::decode, "Qwen3.8 small-batch SM70 NVFP4 MoE decode");
+  m.def("gate_only", &sm70_nvfp4_moe::decode<true>);
+  m.def("down_rows", &sm70_nvfp4_moe::down_rows);
+  m.def("decode", &sm70_nvfp4_moe::decode<false>, "Qwen3.8 small-batch SM70 NVFP4 MoE decode");
   m.def("decode_ep4", &sm70_nvfp4_moe::decode_ep4,
         "Qwen3.8 EP4 SM70 NVFP4 MoE decode (E=128, I=640, M <= 256)");
   m.def("decode_legacy", &sm70_nvfp4_moe::decode_legacy, "Legacy four-launch decode");

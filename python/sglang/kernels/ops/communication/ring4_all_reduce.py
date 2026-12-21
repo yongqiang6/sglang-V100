@@ -60,6 +60,8 @@ def ring4_all_reduce(
     use_register_cache: bool = True,
     optimize_sync: bool = True,
     tagged_packets: bool = False,
+    *,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sum four FP16 inputs using only the two supplied NVLink neighbor mappings.
 
@@ -69,7 +71,10 @@ def ring4_all_reduce(
     Register caching only changes per-thread storage, never CTA ownership.
     Workspace layout and counter width must match tagged_packets on all ranks.
     """
-    output = torch.empty_like(input)
+    if output is None:
+        output = torch.empty_like(input)
+    elif output.shape != input.shape or not output.is_contiguous():
+        raise ValueError("Ring4 output must be contiguous and match input shape")
     register_tiles = (
         _ring4_register_tiles(input.numel() * input.element_size(), num_blocks)
         if use_register_cache

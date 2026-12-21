@@ -268,6 +268,46 @@ class TestV100Backport52996CPU(CustomTestCase):
             )
             self.assertEqual(args[-4].dtype, torch.float16)
 
+    def test_qwen4_down_overlap_completes_ffn_once(self):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.models import qwen4_exp
+
+        hidden = self._nvfp4_inputs(16)[0]
+        reduced = torch.empty_like(hidden)
+        boundary = MagicMock()
+        boundary.prepare.return_value = hidden
+        layer = SimpleNamespace(
+            _overlap_down=True,
+            _decode_moe_comm=None,
+            ffn_boundary=boundary,
+            mlp=MagicMock(),
+        )
+        batch = MagicMock()
+        run = Qwen4ExpAttentionDecoderLayer._run_ffn_stage
+        with (
+            patch.object(
+                qwen4_exp,
+                "get_attn_tp_context",
+                return_value=SimpleNamespace(input_scattered=False),
+            ),
+            patch("sglang.srt.layers.moe.qwen4_ring4.try_overlap_down") as overlap,
+        ):
+            batch.forward_mode.is_target_verify.return_value = False
+            run(layer, hidden, batch)
+            overlap.assert_not_called()
+            batch.forward_mode.is_target_verify.return_value = True
+            overlap.return_value = None
+            run(layer, hidden, batch)
+            boundary.complete_now.assert_not_called()
+            overlap.return_value = reduced
+            run(layer, hidden, batch)
+            boundary.complete_now.assert_called_once_with(
+                reduced, batch, already_reduced=True
+            )
+            self.assertEqual(boundary.exit.call_count, 2)
+            self.assertEqual(layer.mlp.call_count, 2)
+
     def test_nvfp4_fused_route_cap_matches_python_row_cap(self):
         source = (
             KERNEL_PATH / "csrc" / "moe" / "sm70_nvfp4_moe_decode.cu"

@@ -120,6 +120,23 @@ def sm70_nvfp4_moe_ops_loaded() -> bool:
     return _load_ops() is not None
 
 
+def fused_buffers(num_routes, device):
+    # The fused kernels keep split-K partials on chip: gate_up_partials
+    # holds only the per-route gate/up pre-activations.
+    gate_up_partials = torch.empty(
+        (num_routes, 2 * INTERMEDIATE_SIZE),
+        dtype=torch.float32,
+        device=device,
+    )
+    if num_routes > 4 * TOP_K and envs.SGLANG_V100_NVFP4_MOE_PAIRED_GATE.get():
+        # One int4 task and one sorted index per route, plus the task count.
+        activated = torch.empty(5 * num_routes + 1, dtype=torch.int32, device=device)
+    else:
+        activated = torch.empty((0,), dtype=torch.float16, device=device)
+    down_partials = torch.empty((0,), dtype=torch.float32, device=device)
+    return gate_up_partials, activated, down_partials
+
+
 def sm70_nvfp4_moe_decode(
     hidden_states: torch.Tensor,
     w13: torch.Tensor,
@@ -177,19 +194,7 @@ def sm70_nvfp4_moe_decode(
         hidden_states, w13, w2, w13_scales, w2_scales
     )
     if aligned:
-        # The fused kernels keep split-K partials on chip: gate_up_partials
-        # holds only the per-route gate/up pre-activations.
-        gate_up_partials = torch.empty(
-            (num_routes, 2 * INTERMEDIATE_SIZE),
-            dtype=torch.float32,
-            device=device,
-        )
-        if hidden_states.shape[0] > 4 and envs.SGLANG_V100_NVFP4_MOE_PAIRED_GATE.get():
-            # One int4 task and one sorted index per route, plus the task count.
-            activated = torch.empty(5 * num_routes + 1, dtype=torch.int32, device=device)
-        else:
-            activated = torch.empty((0,), dtype=torch.float16, device=device)
-        down_partials = torch.empty((0,), dtype=torch.float32, device=device)
+        gate_up_partials, activated, down_partials = fused_buffers(num_routes, device)
     else:
         gate_up_partials = torch.empty(
             (_GATE_UP_SPLITS, num_routes, 2 * INTERMEDIATE_SIZE),

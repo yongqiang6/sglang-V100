@@ -57,6 +57,7 @@ class Ring4AllReduce:
         self.use_register_cache = envs.SGLANG_RING4_USE_REGISTER_CACHE.get()
         self.optimize_sync = envs.SGLANG_RING4_OPT_SYNC.get()
         self.tagged_packets = envs.SGLANG_RING4_USE_TAGGED_PACKETS.get()
+        self.overlap_down = envs.SGLANG_V100_MOE_DOWN_RING4_OVERLAP.get()
         self.order = tuple(int(rank) for rank in envs.SGLANG_RING4_ORDER.get())
         self.first_peer, self.second_peer = ring4_partners(self.rank, self.order)
         self.max_size = envs.SGLANG_RING4_MAX_BYTES.get()
@@ -78,7 +79,16 @@ class Ring4AllReduce:
             self.optimize_sync,
             self.tagged_packets,
             self.workspace_regions,
+            self.overlap_down,
         )
+        # Diverging between one full and two split calls would desynchronize
+        # peer counters even when every message fits in the same workspace.
+        if self.overlap_down:
+            config += (
+                envs.SGLANG_V100_NVFP4_MOE_DECODE.get(),
+                envs.SGLANG_V100_NVFP4_MOE_DECODE_MAX_TOKENS.get(),
+                envs.SGLANG_V100_NVFP4_MOE_HALF_PARTIALS.get(),
+            )
         configs = [None] * self.world_size
         dist.all_gather_object(configs, config, group=group)
         if any(other != config for other in configs):
@@ -110,6 +120,9 @@ class Ring4AllReduce:
         if any(item is not None for item in errors):
             raise RuntimeError(f"Ring4 JIT compilation failed: {errors}")
         self._init_workspace(workspace_size)
+        self.down_stream = (
+            torch.cuda.Stream(device=self.device) if self.overlap_down else None
+        )
         self.disabled = False
         self.original_disabled = False
         logger.info(
@@ -220,7 +233,9 @@ class Ring4AllReduce:
             and input.data_ptr() % 16 == 0
         )
 
-    def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
+    def custom_all_reduce(
+        self, input: torch.Tensor, *, output: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         region = ring4_region_for_bytes(
             self.workspace_regions, input.numel() * input.element_size()
         )
@@ -234,6 +249,7 @@ class Ring4AllReduce:
             self.use_register_cache,
             self.optimize_sync,
             self.tagged_packets,
+            output=output,
         )
 
     @contextmanager

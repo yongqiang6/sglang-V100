@@ -235,13 +235,16 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        return self.runner.run(dispatch_output, self.get_marlin_quant_info(layer))
+
+    def get_marlin_quant_info(self, layer: torch.nn.Module):
         from sglang.srt.layers.moe.moe_runner.marlin import MarlinMoeQuantInfo
 
         expert_map = layer.dispatcher.local_expert_mapping
         global_num_experts = (
             layer.dispatcher.num_experts if expert_map is not None else -1
         )
-        quant_info = MarlinMoeQuantInfo(
+        return MarlinMoeQuantInfo(
             w13_qweight=layer.w13_weight,
             w2_qweight=layer.w2_weight,
             w13_scales=layer.w13_weight_scale,
@@ -254,4 +257,3 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
             expert_map=expert_map,
             global_num_experts=global_num_experts,
         )
-        return self.runner.run(dispatch_output, quant_info)

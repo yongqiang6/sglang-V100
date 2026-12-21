@@ -1660,6 +1660,11 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
+        self._overlap_down = (
+            _is_cuda
+            and envs.SGLANG_V100_MOE_DOWN_RING4_OVERLAP.get()
+            and isinstance(self.mlp, Qwen2MoeSparseMoeBlock)
+        )
 
     @contextmanager
     def hc_norms(self, normalized_input, next_norm):
@@ -1771,6 +1776,19 @@ class Qwen4ExpLayerExtensionMixin:
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if (
+            self._overlap_down
+            and forward_batch.forward_mode.is_target_verify()
+            and not torch.compiler.is_compiling()
+            and not get_attn_tp_context().input_scattered
+        ):
+            from sglang.srt.layers.moe.qwen4_ring4 import try_overlap_down
+
+            reduced = try_overlap_down(hidden_states, self.mlp)
+            if reduced is not None:
+                return self.ffn_boundary.complete_now(
+                    reduced, forward_batch, already_reduced=True
+                )
         if (
             self._decode_moe_comm is not None
             and hidden_states.shape[0] == 1

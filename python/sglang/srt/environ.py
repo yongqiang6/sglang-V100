@@ -1399,6 +1399,8 @@ class Envs:
     # Experimental neighbor-only two-round FP16 all-reduce on a four-GPU cycle.
     # ORDER is a cycle of process-group ranks, after CUDA_VISIBLE_DEVICES mapping.
     SGLANG_ENABLE_RING4_ALL_REDUCE = EnvBool(False)
+    # Split TP4 NVFP4 target verify Down into two ordered Ring4 reductions.
+    SGLANG_V100_MOE_DOWN_RING4_OVERLAP = EnvBool(False)
     SGLANG_RING4_ORDER = EnvTuple(("0", "1", "2", "3"))
     SGLANG_RING4_MAX_BYTES = EnvInt(128 * 1024)
     # 0 selects 4 CTAs through 32 KiB and 16 above, with disjoint workspaces.
