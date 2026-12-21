@@ -43,6 +43,7 @@ class Ring4AllReduce:
     ):
         self.disabled = True
         self.original_disabled = True
+        self.hc_pair_workspace = None
         self._allocation = None
         self._ipc_manager = None
         self._lib = None
@@ -69,6 +70,11 @@ class Ring4AllReduce:
         last_region = self.workspace_regions[-1]
         workspace_size = last_region.offset + last_region.size_bytes
 
+        use_hc_pair = (
+            envs.SGLANG_SM70_PAIR_SHARDED_HC.get()
+            and envs.SGLANG_SM70_HC_PAIR_IPC.get()
+        )
+
         # Agree before allocating or launching: different capacities/geometry or
         # rank order would otherwise make peers poll incompatible inboxes.
         config = (
@@ -80,6 +86,7 @@ class Ring4AllReduce:
             self.tagged_packets,
             self.workspace_regions,
             self.overlap_down,
+            use_hc_pair,
         )
         # Diverging between one full and two split calls would desynchronize
         # peer counters even when every message fits in the same workspace.
@@ -105,6 +112,12 @@ class Ring4AllReduce:
         # compilation is needed by capture() or by the first graph replay.
         error = None
         try:
+            if use_hc_pair:
+                from sglang.kernels.ops.communication.hc_pair import get_hc_pair_module
+
+                # Separate double buffers and counters from both Ring4 geometries.
+                hc_offset = (workspace_size + 127) & ~127
+                workspace_size = hc_offset + get_hc_pair_module().workspace_size()
             for region in self.workspace_regions:
                 for tiles in (0, 1, 4) if self.use_register_cache else (0,):
                     get_ring4_all_reduce_module(
@@ -120,6 +133,12 @@ class Ring4AllReduce:
         if any(item is not None for item in errors):
             raise RuntimeError(f"Ring4 JIT compilation failed: {errors}")
         self._init_workspace(workspace_size)
+        if use_hc_pair:
+            self.hc_pair_workspace = (
+                self._allocation.value + hc_offset,
+                self.first_peer_ptr + hc_offset,
+            )
+            logger.info("HC pair IPC enabled: rank=%d peer=%d", self.rank, self.first_peer)
         self.down_stream = (
             torch.cuda.Stream(device=self.device) if self.overlap_down else None
         )
@@ -265,6 +284,7 @@ class Ring4AllReduce:
                 self._ipc_manager = None
 
     def _release_local_resources(self) -> None:
+        self.hc_pair_workspace = None
         self._close_mappings()
         with torch.cuda.device(self.device):
             if self._allocation is not None:

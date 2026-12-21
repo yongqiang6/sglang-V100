@@ -1344,6 +1344,8 @@ class Envs:
     # Needs SM70, TP4 on a four-GPU ring/neighbor topology, pp_size=1, no DP
     # attention or MoE A2A; takes precedence over the W8A16 HC path.
     SGLANG_SM70_PAIR_SHARDED_HC = EnvBool(False)
+    # Replace packed TP sums with one-hop exchanges on Ring4's first matching.
+    SGLANG_SM70_HC_PAIR_IPC = EnvBool(False)
     # Greedy TP decoding exchanges one top-1 candidate per rank instead of the
     # vocabulary logits (eager steps only; see layers/greedy_tp_top1.py).
     SGLANG_V100_GREEDY_TP_TOP1 = EnvBool(False)

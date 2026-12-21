@@ -127,6 +127,36 @@ class TestSm70HcPairSharded(CustomTestCase):
         self.assertTrue((group.packed[1][1] == 5).all())
         self.assertTrue((group.packed[1][0] == 0).all())
 
+    def test_ipc_skips_packing_and_fuses_small_down(self):
+        from unittest.mock import Mock
+
+        ptrs = (128, 256)
+        comm = SimpleNamespace(
+            disabled=False, device=torch.device("cpu"), hc_pair_workspace=ptrs
+        )
+        group = SimpleNamespace(ca_comm=comm, all_reduce=Mock(return_value=None))
+        module = Mock()
+        weights = (
+            torch.empty(320, 5120, dtype=torch.float16),
+            torch.empty(5120, 320, dtype=torch.float16),
+            torch.empty(4, 10240, dtype=torch.float16),
+        )
+        with (
+            patch.object(pair, "_module", return_value=module),
+            patch.object(pair, "hc_pair_reduce", side_effect=lambda t, ws: t) as reduce,
+        ):
+            for rows in (5, 9):
+                x = torch.zeros(rows, pair.ROW_SIZE, dtype=torch.float16)
+                pair.pair_mix(x, *weights, 0, 0, 0, 0, group)
+        group.all_reduce.assert_not_called()
+        module.post.assert_not_called()
+        module.post_ipc.assert_called_once()
+        self.assertEqual(module.post_ipc.call_args.args[-2:], ptrs)
+        self.assertEqual(
+            [(tuple(c.args[0].shape), c.args[1]) for c in reduce.call_args_list],
+            [((5, 2560), ptrs), ((9, 320), ptrs), ((9, 2560), ptrs)],
+        )
+
     def test_pair_mix_medium_rows_uses_half_weight_matmul(self):
         class FakeGroup:
             def __init__(self):

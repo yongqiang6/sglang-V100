@@ -5,8 +5,8 @@ the rank with pair-position 0 keeps streams 0-1 and the rank with position 1
 keeps streams 2-3. The HC mix down/up weights are stored as half slices
 [lowrank, 2H] / [2H, lowrank], halving their VRAM and HBM reads per rank.
 
-Decode/verify rows use local partial kernels plus one packed TP all-reduce per
-projection (two slot halves keep the two rank pairs separate). Large prefill
+Decode/verify rows exchange partials directly within each pair when enabled,
+otherwise using a packed TP all-reduce per projection. Large prefill
 batches gather the partner half over neighbor CUDA IPC into a shared
 full-weight scratch and reuse the existing full-weight mix kernels.
 """
@@ -16,7 +16,10 @@ from __future__ import annotations
 import torch
 from torch.nn import functional as F
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.ops.communication.hc_pair import (
+    get_hc_pair_module as _module,
+    hc_pair_reduce,
+)
 from sglang.kernels.ops.gemm.sm70_dense_gemv import is_aligned_fp16, is_sm70
 from sglang.srt.environ import envs
 
@@ -30,21 +33,6 @@ MAX_SHARDED_ROWS = 256
 
 _IPC_MANAGER = None
 _SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-
-
-@cache_once
-def _module():
-    return load_jit(
-        "sm70_hc_pair_sharded",
-        cuda_files=["elementwise/sm70_hc_pair_sharded.cuh"],
-        cuda_wrappers=[
-            ("down_partial", "sglang::sm70_hc_pair_sharded::down_partial"),
-            ("post", "sglang::sm70_hc_pair_sharded::post"),
-            ("up_partial", "sglang::sm70_hc_pair_sharded::up_partial"),
-            ("gather_weights", "sglang::sm70_hc_pair_sharded::gather_weights"),
-        ],
-        extra_cuda_cflags=["--fmad=false"],
-    )
 
 
 def _ipc_manager():
@@ -156,19 +144,32 @@ def pair_mix(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     rows = x_norm.shape[0]
     device = x_norm.device
+    comm = getattr(group, "ca_comm", None)
+    ipc = getattr(comm, "hc_pair_workspace", None)
+    if ipc is not None and (comm.disabled or comm.device != device):
+        ipc = None
+
+    def reduce_partial(t):
+        if ipc is not None:
+            return hc_pair_reduce(t, ipc)
+        return _pair_all_reduce(t, group, pair_idx)
+
     if rows <= MAX_ROWS:
         module = _module()
         down_partial = torch.empty((rows, LOWRANK), dtype=torch.float16, device=device)
         module.down_partial(x_norm, w_down_half, down_partial, side)
-        down_sum = _pair_all_reduce(down_partial, group, pair_idx)
         down_silu = torch.empty_like(down_partial)
         partials = torch.empty((rows, 8, 4), dtype=torch.float32, device=device)
-        module.post(down_sum, x_norm, inject, down_silu, partials)
+        if ipc is None:
+            down_sum = reduce_partial(down_partial)
+            module.post(down_sum, x_norm, inject, down_silu, partials)
+        else:
+            module.post_ipc(down_partial, x_norm, inject, down_silu, partials, *ipc)
         up_partial = torch.empty(
             (rows, HIDDEN_SIZE), dtype=torch.float16, device=device
         )
         module.up_partial(down_silu, w_up_half, x_norm, up_partial, side)
-        mixed = _pair_all_reduce(up_partial, group, pair_idx)
+        mixed = reduce_partial(up_partial)
         return mixed, partials
 
     if rows <= MAX_SHARDED_ROWS:
@@ -177,13 +178,13 @@ def pair_mix(
             rows, HALF_ROW
         ).contiguous()
         down_partial = F.linear(x_local, w_down_half)
-        down_sum = _pair_all_reduce(down_partial, group, pair_idx)
+        down_sum = reduce_partial(down_partial)
         down_silu = F.silu(down_sum * 0.25)
         up_logits = F.linear(down_silu, w_up_half)
         gate = torch.sigmoid(up_logits.float())
         x_owned = x_streams[:, side * 2 : side * 2 + 2, :].float()
         contrib = (gate.view(rows, 2, HIDDEN_SIZE) * x_owned).sum(dim=1) * 0.25
-        mixed = _pair_all_reduce(contrib.to(x_norm.dtype), group, pair_idx)
+        mixed = reduce_partial(contrib.to(x_norm.dtype))
         return mixed, None
 
     scratch_down, scratch_up = _SCRATCH.get(

@@ -572,11 +572,10 @@ measured on a V100 yet, each with a switch for A/B runs:
   stream per rank, up to eight rows), with partials summed by the TP
   all-reduce (the ring4 communicator with `SGLANG_ENABLE_RING4_ALL_REDUCE=1`).
   `SGLANG_SM70_PAIR_SHARDED_HC=1` is the two-way neighbor-pair compromise:
-  each rank keeps half of the four HC streams' down/up weights (positions
-  `rank % 2`: streams 0-1 or 2-3, saving about 0.6 GB/GPU of replicated HC
-  weights at the default 95 modules), pairs with the first ring neighbor from
-  `SGLANG_RING4_ORDER`, and exchanges the two partial projections with one
-  packed TP all-reduce for decode/verify rows up to 256. Larger prefill
+  each rank keeps half the HC mix weights, saving about 0.6 GB/GPU at the
+  default 95 modules. Even positions in `SGLANG_RING4_ORDER` own streams 0-1
+  and odd positions own 2-3. By default each mix uses one packed TP
+  all-reduce **per projection** for up to 256 rows. Larger prefill
   chunks gather the partner half over neighbor CUDA IPC into a shared
   full-weight scratch and reuse `hc_mix_gemm`. It requires TP4, `pp_size=1`,
   no DP attention or MoE A2A, works with W8A16 dense (pair-sharded HC takes
@@ -601,6 +600,44 @@ decode work ran Qwen3.8 Flash Next at about 38 tok/s with MTP (accept length
 3.05), against about 70 on the fork's image. With the ported kernels the same
 server was reported at about 65 tok/s single-stream (MTP 3 steps / 4 draft
 tokens, `NCCL_P2P_LEVEL=NVL`, so NCCL all-reduces went through host memory).
+
+### Direct HC pair exchange (experimental)
+
+Enable all three flags before loading the model on every rank.
+
+```bash
+export SGLANG_ENABLE_RING4_ALL_REDUCE=1
+export SGLANG_SM70_PAIR_SHARDED_HC=1
+export SGLANG_SM70_HC_PAIR_IPC=1
+```
+
+Check for `HC pair IPC enabled` and the expected first neighbor in each rank's
+log. With an active Ring4 communicator, adjacent ranks exchange only their
+own FP16 partials in one round per projection. They use 2,634,752 additional
+bytes per communicator for independent double buffers and sequence counters.
+For 1–8 rows the post kernel sums the Down partials before SiLU and computes
+the injection partials. Up uses a separate pair sum. For 9–256 rows both
+projections use separate pair sums. Larger batches retain weight gathering.
+Without an active workspace, the packed TP path remains in use. Keep calls
+ordered across streams and graph replays. Set the IPC flag to 0 and restart
+to restore packed sums, or disable pair sharding to restore replicated weights.
+
+On a four-GPU NVLink cycle, compare packed and direct graphs with the same
+weights, changing inputs and alternating row counts. The script checks both
+outputs bitwise and reports worst-rank median latency over hot graph replays.
+It raises the benchmark's Ring4 capacity to fit the largest packed input.
+
+```bash
+PYTHONPATH=python torchrun --standalone --nproc-per-node=4 scripts/v100/check_hc_pair_ipc.py
+PYTHONPATH=python python3 scripts/v100/check_hc_pair_ipc.py --loopback --rows 1 4 5 8 9 24 256
+```
+
+Loopback uses the same GPU as sender and receiver and cannot assess peer
+synchronization or NVLink performance. For c1 MTP4 compare all three model
+configurations with fixed prompts and acceptance settings. Record actual
+tokens per cycle, throughput, latency and memory. Each eligible HC mix
+replaces two packed TP calls, so 95 such mixes would remove 190 packed calls
+per target forward. Two neighbor exchanges per mix remain.
 
 ## Verification status
 

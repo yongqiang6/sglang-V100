@@ -17,6 +17,15 @@ __all__ = []
 
 register_kernel(
     KernelSpec(
+        op="communication.hc_pair_reduce",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.hc_pair:hc_pair_reduce",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(7, 0))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="communication.ring4_all_reduce",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.communication.ring4_all_reduce:ring4_all_reduce",

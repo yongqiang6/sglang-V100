@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Two-stream-per-rank (paired) FP16 HC mix partials for four-rank SM70 decode.
+#include "../distributed/hc_pair.cuh"
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 #include <sgl_kernel/utils.cuh>
@@ -70,13 +71,15 @@ __global__ __launch_bounds__(kHalfRow / 8) void down_partial_kernel(
 
 // blockIdx.y < 32 computes the eight gate splits for four branches; blockIdx.y
 // 32 turns the pair-reduced down partial into silu(x / 4).
-template <int H, int D>
+template <int H, int D, bool PairIPC>
 __global__ __launch_bounds__(32) void post_kernel(
     const half* __restrict__ down_sum,
     const half* __restrict__ x_norm,
     const half* __restrict__ inject,
     half* __restrict__ down_silu,
-    float* __restrict__ partials) {
+    float* __restrict__ partials,
+    hc_pair::Workspace* local,
+    hc_pair::Workspace* peer) {
   constexpr int kRow = 4 * H;
   constexpr int kVecsPerRow = kRow / 8;
   constexpr int kVecsPerThread = kVecsPerRow / 256;
@@ -107,11 +110,17 @@ __global__ __launch_bounds__(32) void post_kernel(
     if (tid == 0) partials[(m * 8 + split) * 4 + branch] = sum;
     return;
   }
-  for (int d = tid; d < D; d += 32) {
-    const float value =
-        __half2float(down_sum[static_cast<size_t>(m) * D + d]) * 0.25f;
-    down_silu[static_cast<size_t>(m) * D + d] =
-        __float2half_rn(value / (1.f + __expf(-value)));
+  if constexpr (PairIPC) {
+    // All 32 lanes exchange this row, including the 8-vector tail.
+    hc_pair::exchange<true>(down_sum, down_silu, local->post, peer->post,
+                            m * (D / 8) + tid, (m + 1) * (D / 8), 32);
+  } else {
+    for (int d = tid; d < D; d += 32) {
+      const float value =
+          __half2float(down_sum[static_cast<size_t>(m) * D + d]) * 0.25f;
+      down_silu[static_cast<size_t>(m) * D + d] =
+          __float2half_rn(value / (1.f + __expf(-value)));
+    }
   }
 }
 
@@ -291,12 +300,14 @@ void down_partial(
   }
 }
 
-void post(
+template <bool PairIPC>
+void post_impl(
     tvm::ffi::TensorView down_sum,
     tvm::ffi::TensorView x_norm,
     tvm::ffi::TensorView inject,
     tvm::ffi::TensorView down_silu,
-    tvm::ffi::TensorView partials) {
+    tvm::ffi::TensorView partials,
+    uint64_t local, uint64_t peer) {
   using namespace host;
   auto dev = SymbolicDevice{};
   dev.set_options<kDLCUDA>();
@@ -316,12 +327,19 @@ void post(
           reinterpret_cast<uintptr_t>(down_silu.data_ptr()) % 16 == 0,
       "pair-sharded HC post operands must be 16-byte aligned");
   LaunchKernel(dim3(num_rows, 33), 32, dev.unwrap())(
-      post_kernel<kHidden, kLowrank>,
+      post_kernel<kHidden, kLowrank, PairIPC>,
       static_cast<const half*>(down_sum.data_ptr()),
       static_cast<const half*>(x_norm.data_ptr()),
       static_cast<const half*>(inject.data_ptr()),
       static_cast<half*>(down_silu.data_ptr()),
-      static_cast<float*>(partials.data_ptr()));
+      static_cast<float*>(partials.data_ptr()),
+      PairIPC ? hc_pair::checked_ptr(local) : nullptr,
+      PairIPC ? hc_pair::checked_ptr(peer) : nullptr);
+}
+
+void post(tvm::ffi::TensorView down, tvm::ffi::TensorView x, tvm::ffi::TensorView inject,
+          tvm::ffi::TensorView silu, tvm::ffi::TensorView partials) {
+  post_impl<false>(down, x, inject, silu, partials, 0, 0);
 }
 
 void up_partial(
