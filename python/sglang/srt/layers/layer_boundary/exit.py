@@ -43,6 +43,7 @@ from sglang.srt.layers.layer_boundary.ops import (
     all_reduce_to_dp_local,
     dp_reduce_scatter,
     dp_reduce_scatterv,
+    keep_output,
     sum_output,
     to_dp_local,
 )
@@ -390,6 +391,22 @@ class ExitPolicy:
                 )
             hidden_states = steps.output.sum_impl.run(hidden_states, forward_batch)
         elif owes_sum:
+            # A producer update may consume the sum directly only when no
+            # transform or row movement intervenes before the write-back.
+            if (
+                residual is not None
+                and output_move is keep_output
+                and steps.output.transform is None
+                and not steps.returns_over_dp
+                and update is not None
+                and update.applied_at_exit
+                and hasattr(type(update), "try_sum_and_update")
+            ):
+                combined = update.try_sum_and_update(
+                    hidden_states, residual, forward_batch, steps.output.group
+                )
+                if combined is not None:
+                    return combined, None
             hidden_states = sum_output(
                 hidden_states,
                 steps.output.group,

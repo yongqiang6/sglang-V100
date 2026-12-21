@@ -338,6 +338,21 @@ struct HcCombineSplitKernel {
   static constexpr auto gate_kernel = hc_combine_gate_kernel<kHcCount, kHiddenSize, kUsePDL, DType>;
   static constexpr auto apply_kernel = hc_combine_apply_kernel<kHcCount, kHiddenSize, kUsePDL, DType>;
 
+  static void gate(tvm::ffi::TensorView normed, tvm::ffi::TensorView weight, tvm::ffi::TensorView partials) {
+    using namespace host;
+    using namespace hc_combine_split_detail;
+    auto rows = SymbolicSize{"rows"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    TensorMatcher({rows, kHcCount * kHiddenSize}).with_dtype<DType>().with_device(device).verify(normed);
+    TensorMatcher({kHcCount, kHcCount * kHiddenSize}).with_dtype<DType>().with_device(device).verify(weight);
+    TensorMatcher({rows, kSplit, kHcCount}).with_dtype<fp32_t>().with_device(device).verify(partials);
+    const auto params = HcCombineSplitParams{
+        nullptr, nullptr, normed.data_ptr(), weight.data_ptr(), nullptr, static_cast<float*>(partials.data_ptr())};
+    LaunchKernel(dim3(rows.unwrap(), kSplit * kHcCount), kGateThreads, device.unwrap())
+        .enable_pdl(kUsePDL)(gate_kernel, params);
+  }
+
   static void
   run(const tvm::ffi::TensorView block_output,
       const tvm::ffi::TensorView residual,

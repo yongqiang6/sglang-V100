@@ -498,6 +498,61 @@ def test_ring4_neighbor_only_graph_switching(
         comm.close()
 
 
+@pytest.mark.parametrize("bidirectional", [False, True])
+@torch.inference_mode()
+def test_ring4_hc_graph_matches_split_combine(bidirectional: bool) -> None:
+    """Alternate ordinary and HC writes on the same counters and inboxes."""
+    if int(os.environ.get("WORLD_SIZE", "0")) != 4:
+        pytest.skip("Ring4 is defined only for four ranks")
+    from sglang.kernels.ops.elementwise.hc_combine import (
+        _hc_gate_partials,
+        hc_combine_split,
+    )
+    from sglang.srt.distributed.device_communicators.ring4_all_reduce import (
+        Ring4AllReduce,
+    )
+    from sglang.srt.environ import envs
+
+    group = _init_cpu_group_once()
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    with (
+        envs.SGLANG_RING4_ORDER.override("0,1,2,3"),
+        envs.SGLANG_RING4_MAX_BYTES.override(128 * 1024),
+        envs.SGLANG_RING4_NUM_BLOCKS.override(4),
+        envs.SGLANG_RING4_AUTOTUNE.override(False),
+        envs.SGLANG_RING4_USE_REGISTER_CACHE.override(True),
+        envs.SGLANG_RING4_BIDIRECTIONAL.override(bidirectional),
+        envs.SGLANG_RING4_USE_TAGGED_PACKETS.override(False),
+        envs.SGLANG_SM70_HC_COMBINE_NORM.override(False),
+        envs.SGLANG_RING4_FUSE_HC_COMBINE.override(True),
+    ):
+        comm = Ring4AllReduce(group, device)
+    if comm.disabled:
+        pytest.skip("Ring4 requires a local NVLink cycle")
+    try:
+        for rows in (1, 4, 17, 24):
+            x = torch.randn((rows, 2560), dtype=torch.float16, device=device)
+            r = torch.randn((rows, 10240), dtype=x.dtype, device=device)
+            n = torch.randn_like(r)
+            w = torch.randn((4, 10240), dtype=x.dtype, device=device) * 0.02
+            _hc_gate_partials(n, w)
+            graph = torch.cuda.CUDAGraph()
+            with comm.capture(), torch.cuda.graph(graph):
+                partials = _hc_gate_partials(n, w)
+                actual = comm.custom_all_reduce(x, hc=(r, partials))
+            for _ in range(3):
+                x.normal_()
+                n.neg_()
+                ref = hc_combine_split(comm.custom_all_reduce(x), r, n, w, 4, 2560)
+                graph.replay()
+                torch.testing.assert_close(
+                    actual.view(torch.int16), ref.view(torch.int16), atol=0, rtol=0
+                )
+    finally:
+        torch.cuda.synchronize()
+        comm.close()
+
+
 @pytest.mark.parametrize("capacity", [16, 128 * 1024])
 @torch.inference_mode()
 def test_ring4_tagged_counter_wrap_retires_inactive_tails(capacity: int) -> None:

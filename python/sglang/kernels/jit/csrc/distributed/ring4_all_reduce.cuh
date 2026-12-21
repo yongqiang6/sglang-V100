@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 
 #include <sgl_kernel/distributed/ptx.cuh>
 
 #include <cstdint>
+#include <type_traits>
 #include <cuda_fp16.h>
 
 namespace sglang {
@@ -82,11 +84,52 @@ SGL_DEVICE void ring4_wait(const uint32_t* flag, uint32_t sequence) {
   __syncthreads();
 }
 
+// Each full warp processes 32 adjacent half8 vectors of one 2560-wide
+// row. Lanes 0..3 reproduce hc_combine_apply_kernel's eight-split sum.
+struct Ring4HCOutput {
+  half* output;
+  const half* residual;
+  const float* partials;
+
+  SGL_DEVICE void store(const device::AlignedVector<half, 8>& y, uint32_t vi) const {
+    constexpr uint32_t width = 2560 / 8;
+    const uint32_t row = vi / width;
+    const uint32_t lane = threadIdx.x % 32;
+    float a = 0;
+    if (lane < 4) {
+      float total = 0;
+#pragma unroll
+      for (uint32_t s = 0; s < 8; ++s) total += partials[(row * 8 + s) * 4 + lane];
+      a = 2.0f / (1.0f + device::math::exp(-total / 4));
+    }
+#pragma unroll
+    for (uint32_t c = 0; c < 4; ++c) {
+      const float gate = __shfl_sync(0xffffffff, a, c);
+      const uint32_t index = vi + (row * 3 + c) * width;
+      device::AlignedVector<half, 8> r;
+      r.load(residual, index);
+#pragma unroll
+      for (uint32_t j = 0; j < 8; ++j)
+        r[j] = __float2half_rn(__half2float(r[j]) + gate * __half2float(y[j]));
+      r.store(output, index);
+    }
+  }
+};
+
+template <typename Output>
+SGL_DEVICE void ring4_store(device::AlignedVector<half, 8>& result, Output output, uint32_t vi) {
+  if constexpr (std::is_same_v<Output, Ring4HCOutput>) {
+    output.store(result, vi);
+  } else {
+    result.store(output, vi);
+  }
+}
+
 /// Keep a bounded number of input vectors and FP32 partials in registers.
-template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync>
+template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync, typename Output>
 SGL_DEVICE void ring4_all_reduce_registers(
     const half* __restrict__ input,
-    half* __restrict__ output,
+    Output output,
     Ring4Workspace<kBlocks> local,
     Ring4Workspace<kBlocks> first_peer,
     Ring4Workspace<kBlocks> second_peer,
@@ -144,16 +187,16 @@ SGL_DEVICE void ring4_all_reduce_registers(
           result[part * 4 + j] = __float2half_rn(partials[tile][part][j] + received[j]);
         }
       }
-      result.store(output, vi);
+      ring4_store(result, output, vi);
     }
   }
 }
 
 /// Two matchings on the cycle: exchange inputs, then exchange FP32 pair sums.
-template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync>
+template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync, typename Output>
 SGL_DEVICE void ring4_all_reduce_impl(
     const half* __restrict__ input,
-    half* __restrict__ output,
+    Output output,
     Ring4Workspace<kBlocks> local,
     Ring4Workspace<kBlocks> first_peer,
     Ring4Workspace<kBlocks> second_peer,
@@ -210,7 +253,7 @@ SGL_DEVICE void ring4_all_reduce_impl(
           result[part * 4 + j] = __float2half_rn(own[j] + received[j]);
         }
       }
-      result.store(output, vi);
+      ring4_store(result, output, vi);
     }
   }
   __syncthreads();
@@ -259,6 +302,19 @@ __global__ void __launch_bounds__(128) ring4_all_reduce_bidirectional_kernel(
   }
 }
 
+template <uint32_t kBlocks, uint32_t kRegisterTiles, bool kOptimizeSync, bool kBidirectional>
+__global__ void __launch_bounds__(128) ring4_all_reduce_hc_kernel(
+    const half* __restrict__ input,
+    Ring4HCOutput output,
+    Ring4Workspace<kBlocks> local,
+    Ring4Workspace<kBlocks> first_peer,
+    Ring4Workspace<kBlocks> second_peer,
+    uint32_t num_vecs) {
+  const bool reverse = kBidirectional && (blockIdx.x & 1u);
+  ring4_all_reduce_impl<kBlocks, kRegisterTiles, kOptimizeSync>(
+      input, output, local, reverse ? second_peer : first_peer, reverse ? first_peer : second_peer, num_vecs);
+}
+
 template <
     uint32_t kBlocks,
     uint32_t kRegisterTiles = 0,
@@ -282,10 +338,50 @@ struct Ring4AllReduceKernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
     TensorMatcher({elements}).with_dtype<half>().with_device(device).ensure_alignment(16).verify(input).verify(output);
+    launch(input, output, local_ptr, first_peer_ptr, second_peer_ptr, capacity,
+           static_cast<half*>(output.data_ptr()), elements.unwrap(), device.unwrap());
+  }
+
+  static void run_hc(
+      tvm::ffi::TensorView input,
+      tvm::ffi::TensorView output,
+      uint64_t local_ptr,
+      uint64_t first_peer_ptr,
+      uint64_t second_peer_ptr,
+      int64_t capacity,
+      tvm::ffi::TensorView residual,
+      tvm::ffi::TensorView partials) {
+    using namespace host;
+    static_assert(!kTagged);
+    auto rows = SymbolicSize{"rows"};
+    auto dev = SymbolicDevice{};
+    dev.set_options<kDLCUDA>();
+    TensorMatcher({rows, 2560}).with_dtype<half>().with_device(dev).ensure_alignment(16).verify(input);
+    TensorMatcher({rows, 10240}).with_dtype<half>().with_device(dev).ensure_alignment(16).verify(residual).verify(output);
+    TensorMatcher({rows, 8, 4}).with_dtype<float>().with_device(dev).verify(partials);
+    const auto dst = Ring4HCOutput{
+        static_cast<half*>(output.data_ptr()),
+        static_cast<const half*>(residual.data_ptr()),
+        static_cast<const float*>(partials.data_ptr())};
+    launch(input, output, local_ptr, first_peer_ptr, second_peer_ptr, capacity, dst, rows.unwrap() * 2560, dev.unwrap());
+  }
+
+  template <typename Output>
+  static void launch(
+      tvm::ffi::TensorView input,
+      tvm::ffi::TensorView output,
+      uint64_t local_ptr,
+      uint64_t first_peer_ptr,
+      uint64_t second_peer_ptr,
+      int64_t capacity,
+      Output dst,
+      int64_t elements,
+      DLDevice device) {
+    using namespace host;
     CHECK_HOST(capacity > 0 && capacity <= 16 * 1024 * 1024 && capacity % 16 == 0);
-    CHECK_HOST(elements.unwrap() > 0 && elements.unwrap() * sizeof(half) <= static_cast<uint64_t>(capacity));
-    CHECK_HOST(elements.unwrap() % 8 == 0);
-    if constexpr (kRegisterTiles > 0) CHECK_HOST(elements.unwrap() / 8 <= kBlocks * 128 * kRegisterTiles);
+    CHECK_HOST(elements > 0 && elements * sizeof(half) <= static_cast<uint64_t>(capacity));
+    CHECK_HOST(elements % 8 == 0);
+    if constexpr (kRegisterTiles > 0) CHECK_HOST(elements / 8 <= kBlocks * 128 * kRegisterTiles);
     CHECK_HOST(local_ptr && first_peer_ptr && second_peer_ptr);
     CHECK_HOST(local_ptr % 16 == 0 && first_peer_ptr % 16 == 0 && second_peer_ptr % 16 == 0);
     CHECK_HOST(local_ptr != first_peer_ptr && local_ptr != second_peer_ptr && first_peer_ptr != second_peer_ptr);
@@ -295,7 +391,9 @@ struct Ring4AllReduceKernel {
     const auto first_peer = Ring4Workspace<kBlocks, kTagged>{reinterpret_cast<uint8_t*>(first_peer_ptr), cap};
     const auto second_peer = Ring4Workspace<kBlocks, kTagged>{reinterpret_cast<uint8_t*>(second_peer_ptr), cap};
     const auto kernel = [] {
-      if constexpr (kBidirectional) {
+      if constexpr (std::is_same_v<Output, Ring4HCOutput>) {
+        return ring4_all_reduce_hc_kernel<kBlocks, kRegisterTiles, kOptimizeSync, kBidirectional>;
+      } else if constexpr (kBidirectional) {
         return ring4_all_reduce_bidirectional_kernel<kBlocks, kRegisterTiles, kOptimizeSync, kTagged>;
       } else if constexpr (kTagged) {
         return ring4_all_reduce_tagged_kernel<kBlocks, kRegisterTiles>;
@@ -303,14 +401,14 @@ struct Ring4AllReduceKernel {
         return ring4_all_reduce_kernel<kBlocks, kRegisterTiles, kOptimizeSync>;
       }
     }();
-    LaunchKernel(kBlocks, 128, device.unwrap())(
+    LaunchKernel(kBlocks, 128, device)(
         kernel,
         static_cast<const half*>(input.data_ptr()),
-        static_cast<half*>(output.data_ptr()),
+        dst,
         local,
         first_peer,
         second_peer,
-        static_cast<uint32_t>(elements.unwrap() / 8));
+        static_cast<uint32_t>(elements / 8));
   }
 };
 

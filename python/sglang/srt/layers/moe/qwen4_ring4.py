@@ -10,7 +10,9 @@ from sglang.kernels.ops.moe import sm70_nvfp4_moe_decode as sm70
 from sglang.srt.environ import envs
 
 
-def down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm, *, full_batch):
+def down_ring4(
+    hidden, weights, ids, scores, shared, gate_weight, comm, *, full_batch, defer_sum=False
+):
     """Run one fused Down or overlap two Down slices with ordered reductions."""
     main = torch.cuda.current_stream(hidden.device)
     side = comm.down_stream
@@ -48,7 +50,8 @@ def down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm, *, full_
         native.down_rows_shared(
             pre, w2, scales, global_scale, ids, scores, partial, shared, gate
         )
-        return comm.custom_all_reduce(partial)
+        # The FFN boundary can fold its one outstanding sum into HC.
+        return partial if defer_sum else comm.custom_all_reduce(partial)
 
     def down(chunk):
         args = (
@@ -98,8 +101,8 @@ def down_ring4(hidden, weights, ids, scores, shared, gate_weight, comm, *, full_
     return result
 
 
-def try_overlap_down(hidden, mlp):
-    """Return a complete TP sum, or decline before starting a collective."""
+def try_overlap_down(hidden, mlp, *, defer_sum=False):
+    """Return a TP sum, or a full Down partial when the boundary owes the sum."""
     from sglang.srt.distributed.device_communicators.ring4_all_reduce import (
         Ring4AllReduce,
     )
@@ -138,6 +141,7 @@ def try_overlap_down(hidden, mlp):
         not isinstance(comm, Ring4AllReduce)
         or comm.disabled
         or comm.down_stream is None
+        or (defer_sum and not comm.full_down)
         or (comm.full_down and mlp.shared_expert is None)
         or (mlp.shared_expert is not None and mlp.shared_expert_gate is None)
         or not comm.should_custom_ar(hidden)
@@ -190,5 +194,13 @@ def try_overlap_down(hidden, mlp):
             shared = mlp._forward_shared_experts(hidden, apply_gate=False)
     gate = mlp.shared_expert_gate.weight.squeeze() if shared is not None else None
     return down_ring4(
-        hidden, weights, ids, scores, shared, gate, comm, full_batch=comm.full_down
+        hidden,
+        weights,
+        ids,
+        scores,
+        shared,
+        gate,
+        comm,
+        full_batch=comm.full_down,
+        defer_sum=defer_sum,
     )

@@ -1644,6 +1644,15 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
+        fuse_hc = (
+            self.attn_hyper_connection._sm70_inject_gate
+            and envs.SGLANG_RING4_FUSE_HC_COMBINE.get()
+            and not envs.SGLANG_SM70_HC_COMBINE_NORM.get()
+            and not envs.SGLANG_RING4_USE_TAGGED_PACKETS.get()
+        )
+        self._defer_full_down_sum = (
+            fuse_hc and envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED_FULL.get()
+        )
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
@@ -1653,6 +1662,7 @@ class Qwen4ExpLayerExtensionMixin:
                 ffn_mix=self._ffn_mix,
                 attn_combine=self._attn_combine,
                 ffn_combine=self._ffn_combine,
+                fuse_sum=self._ring4_hc if fuse_hc else None,
                 # The PLE embedding is computed for every row.
                 attn_reads_every_row=_has_ple(layer_id, config),
             ).residual_ops(),
@@ -1709,6 +1719,63 @@ class Qwen4ExpLayerExtensionMixin:
         return self.attn_hyper_connection.mix(
             residual, normalized_input=normalized_input
         )
+
+    def _ring4_hc(self, hidden, residual, normed, partials, batch, group, attention):
+        if (
+            self._hc_norms is None
+            or not batch.forward_mode.is_target_verify()
+            or torch.compiler.is_compiling()
+            or not isinstance(hidden, torch.Tensor)
+            or hidden.ndim != 2
+            or hidden.shape[1] != 2560
+            or not 1 <= hidden.shape[0] <= 32
+        ):
+            return None
+        from sglang.kernels.ops.elementwise.hc_combine import _hc_gate_partials
+        from sglang.kernels.ops.gemm.sm70_dense_gemv import is_aligned_fp16
+        from sglang.srt.distributed.device_communicators.ring4_all_reduce import (
+            Ring4AllReduce,
+        )
+        from sglang.srt.layers.layer_boundary.layout import _sum_group
+        from sglang.srt.layers.moe.utils import post_experts_sum_is_one_all_reduce
+
+        if group is SumGroup.MOE_OUTPUT and not post_experts_sum_is_one_all_reduce():
+            return None
+        comm = _sum_group(group).ca_comm
+        rows = hidden.shape[0]
+        if (
+            not isinstance(comm, Ring4AllReduce)
+            or comm.disabled
+            or not comm.fuse_hc
+            or not comm.should_custom_ar(hidden)
+            or residual is None
+            or residual.shape != (rows, 10240)
+            or residual.device != hidden.device
+            or not is_aligned_fp16(residual)
+        ):
+            return None
+        layer = self.attn_hyper_connection if attention else self.mlp_hyper_connection
+        if partials is None:
+            weight = layer.block_inject_weight.weight
+            if (
+                normed is None
+                or normed.shape != residual.shape
+                or weight.shape != (4, 10240)
+                or normed.device != hidden.device
+                or weight.device != hidden.device
+                or not is_aligned_fp16(normed, weight)
+            ):
+                return None
+            partials = _hc_gate_partials(normed, weight)
+        elif (
+            layer._gate_stream is not None
+            or partials.shape != (rows, 8, 4)
+            or partials.dtype != torch.float32
+            or partials.device != hidden.device
+            or not partials.is_contiguous()
+        ):
+            return None
+        return comm.custom_all_reduce(hidden, hc=(residual, partials))
 
     def _attn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
@@ -1787,10 +1854,11 @@ class Qwen4ExpLayerExtensionMixin:
         ):
             from sglang.srt.layers.moe.qwen4_ring4 import try_overlap_down
 
-            reduced = try_overlap_down(hidden_states, self.mlp)
-            if reduced is not None:
+            defer_sum = self._defer_full_down_sum
+            result = try_overlap_down(hidden_states, self.mlp, defer_sum=defer_sum)
+            if result is not None:
                 return self.ffn_boundary.complete_now(
-                    reduced, forward_batch, already_reduced=True
+                    result, forward_batch, already_reduced=not defer_sum
                 )
         if (
             self._decode_moe_comm is not None

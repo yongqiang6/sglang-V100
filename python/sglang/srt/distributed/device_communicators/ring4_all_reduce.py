@@ -63,6 +63,11 @@ class Ring4AllReduce:
         self.tuned = {}
         self.optimize_sync = envs.SGLANG_RING4_OPT_SYNC.get()
         self.tagged_packets = envs.SGLANG_RING4_USE_TAGGED_PACKETS.get()
+        self.fuse_hc = (
+            envs.SGLANG_RING4_FUSE_HC_COMBINE.get()
+            and not self.tagged_packets
+            and not envs.SGLANG_SM70_HC_COMBINE_NORM.get()
+        )
         self.full_down = envs.SGLANG_V100_MOE_DOWN_FUSE_SHARED_FULL.get()
         self.overlap_down = envs.SGLANG_V100_MOE_DOWN_RING4_OVERLAP.get()
         self.order = tuple(int(rank) for rank in envs.SGLANG_RING4_ORDER.get())
@@ -93,6 +98,7 @@ class Ring4AllReduce:
             self.workspace_regions,
             self.overlap_down,
             self.full_down,
+            self.fuse_hc,
             self.autotune,
             self.bidirectional,
             use_hc_pair,
@@ -138,13 +144,15 @@ class Ring4AllReduce:
                     if size <= self.max_size:
                         variants.update(choices)
             for blocks, tiles in sorted(variants):
-                get_ring4_all_reduce_module(
-                    blocks,
-                    tiles,
-                    self.optimize_sync,
-                    self.tagged_packets,
-                    self.bidirectional,
-                )
+                for fuse_hc in ((False, True) if self.fuse_hc else (False,)):
+                    get_ring4_all_reduce_module(
+                        blocks,
+                        tiles,
+                        self.optimize_sync,
+                        self.tagged_packets,
+                        self.bidirectional,
+                        fuse_hc,
+                    )
         except Exception as exc:
             error = repr(exc)
         errors = [None] * self.world_size
@@ -170,7 +178,7 @@ class Ring4AllReduce:
         logger.info(
             "Ring4 enabled: rank=%d cycle=%s partners=(%d,%d) max_bytes=%d "
             "workspace=%d bytes blocks=%d register_cache=%s optimize_sync=%s "
-            "tagged_packets=%s bidirectional=%s regions=%s; "
+            "tagged_packets=%s bidirectional=%s fuse_hc=%s regions=%s; "
             "FP16 input, FP32 pair sums, neighbor IPC only",
             self.rank,
             self.order,
@@ -183,6 +191,7 @@ class Ring4AllReduce:
             self.optimize_sync,
             self.tagged_packets,
             self.bidirectional,
+            self.fuse_hc,
             [
                 (region.max_bytes, region.num_blocks)
                 for region in self.workspace_regions
@@ -332,16 +341,20 @@ class Ring4AllReduce:
                     )
 
     def custom_all_reduce(
-        self, input: torch.Tensor, *, output: Optional[torch.Tensor] = None
+        self,
+        input: torch.Tensor,
+        *,
+        output: Optional[torch.Tensor] = None,
+        hc: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         size = input.numel() * input.element_size()
         choice = self.tuned.get(size)
         if choice is not None:
-            return self._launch(input, output, *choice)
+            return self._launch(input, output, *choice, hc=hc)
         region = ring4_region_for_bytes(self.workspace_regions, size)
-        return self._launch(input, output, region)
+        return self._launch(input, output, region, hc=hc)
 
-    def _launch(self, input, output, region, tiles=None):
+    def _launch(self, input, output, region, tiles=None, *, hc=None):
         return ring4_all_reduce(
             input,
             self._allocation.value + region.offset,
@@ -355,6 +368,7 @@ class Ring4AllReduce:
             output=output,
             register_tiles=tiles,
             bidirectional=self.bidirectional,
+            hc=hc,
         )
 
     @contextmanager

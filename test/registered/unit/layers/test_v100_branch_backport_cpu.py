@@ -268,6 +268,61 @@ class TestV100Backport52996CPU(CustomTestCase):
             )
             self.assertEqual(args[-4].dtype, torch.float16)
 
+    def test_qwen4_ring4_hc_reuses_or_prepares_gate_before_reducing(self):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.distributed.device_communicators.ring4_all_reduce import (
+            Ring4AllReduce,
+        )
+        from sglang.srt.layers.layer_boundary.layout import SumGroup
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        comm = MagicMock(spec=Ring4AllReduce)
+        comm.disabled = False
+        comm.fuse_hc = True
+        comm.should_custom_ar.return_value = True
+        hc = SimpleNamespace(
+            _gate_stream=None,
+            block_inject_weight=SimpleNamespace(
+                weight=torch.empty(4, 10240, dtype=torch.float16)
+            ),
+        )
+        layer = SimpleNamespace(
+            _hc_norms=object(), attn_hyper_connection=hc, mlp_hyper_connection=hc
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        x = torch.empty(8, 2560, dtype=torch.float16)
+        residual = torch.empty(8, 10240, dtype=torch.float16)
+        normed = torch.empty_like(residual)
+        partials = torch.empty(8, 8, 4)
+        run = Qwen4ExpAttentionDecoderLayer._ring4_hc
+        with (
+            patch(
+                "sglang.srt.layers.layer_boundary.layout._sum_group",
+                return_value=SimpleNamespace(ca_comm=comm),
+            ),
+            patch(
+                "sglang.kernels.ops.elementwise.hc_combine._hc_gate_partials",
+                return_value=partials,
+            ) as gate,
+        ):
+            args = (layer, x, residual, normed)
+            run(*args, partials, batch, SumGroup.ATTN_TP, True)
+            gate.assert_not_called()
+            comm.custom_all_reduce.assert_called_once_with(x, hc=(residual, partials))
+            comm.custom_all_reduce.reset_mock()
+            run(*args, None, batch, SumGroup.TP, False)
+            gate.assert_called_once_with(normed, hc.block_inject_weight.weight)
+            comm.custom_all_reduce.assert_called_once_with(x, hc=(residual, partials))
+            comm.custom_all_reduce.reset_mock()
+            comm.fuse_hc = False
+            self.assertIsNone(run(*args, None, batch, SumGroup.TP, False))
+            comm.fuse_hc = True
+            batch.forward_mode = ForwardMode.DECODE
+            self.assertIsNone(run(*args, None, batch, SumGroup.TP, False))
+            gate.assert_called_once()
+            comm.custom_all_reduce.assert_not_called()
+
     def test_qwen4_full_down_uses_one_fused_store_and_one_reduction(self):
         from unittest.mock import MagicMock
 
@@ -301,6 +356,19 @@ class TestV100Backport52996CPU(CustomTestCase):
             self.assertIs(out, comm.custom_all_reduce.return_value)
 
             comm.custom_all_reduce.reset_mock()
+            partial = qwen4_ring4.down_ring4(
+                hidden,
+                weights,
+                ids,
+                scores,
+                shared,
+                hidden[0],
+                comm,
+                full_batch=True,
+                defer_sum=True,
+            )
+            self.assertIs(partial, native.down_rows_shared.call_args.args[-3])
+            comm.custom_all_reduce.assert_not_called()
             self.assertIsNone(
                 qwen4_ring4.down_ring4(
                     hidden, weights, ids, scores, None, None, comm, full_batch=True
@@ -319,6 +387,7 @@ class TestV100Backport52996CPU(CustomTestCase):
         boundary.prepare.return_value = hidden
         layer = SimpleNamespace(
             _overlap_down=True,
+            _defer_full_down_sum=False,
             _decode_moe_comm=None,
             ffn_boundary=boundary,
             mlp=MagicMock(),
@@ -344,6 +413,12 @@ class TestV100Backport52996CPU(CustomTestCase):
             run(layer, hidden, batch)
             boundary.complete_now.assert_called_once_with(
                 reduced, batch, already_reduced=True
+            )
+            layer._defer_full_down_sum = True
+            run(layer, hidden, batch)
+            overlap.assert_called_with(hidden, layer.mlp, defer_sum=True)
+            boundary.complete_now.assert_called_with(
+                reduced, batch, already_reduced=False
             )
             self.assertEqual(boundary.exit.call_count, 2)
             self.assertEqual(layer.mlp.call_count, 2)

@@ -165,6 +165,52 @@ class TestGatedResidualOps(CustomTestCase):
         self.assertIsNone(state.normed)
         self.assertIsNone(state.gate_partials)
 
+    def test_fused_attention_and_ffn_sums_write_each_residual_once(self):
+        for accept in (True, False):
+            calls = []
+
+            def fuse(hidden, residual, normed, partials, batch, group, attention):
+                calls.append(attention)
+                if accept:
+                    return _combine(hidden * 4, (residual, normed, partials))
+
+            state = _state()
+            state.fuse_sum = fuse
+            residual = _expand(self.hidden)
+            state.normed = _normalize(residual, 1)
+            batch = SimpleNamespace(
+                residual_stream=ResidualStream(residual),
+                forward_mode=ForwardMode.TARGET_VERIFY,
+            )
+            expected = _combine(self.output * 4, (residual, state.normed, None))
+            mixed, ffn_residuals = _mix(2)(expected)
+            with (
+                fixture.planning(fixture.parallel_of(attn_dp=1, attn_tp=4)),
+                layer_stack(),
+            ):
+                attn, ffn = _build_qwen4_exp_stages(
+                    SimpleNamespace(model_type="qwen4_exp_text"), 0, state.residual_ops()
+                )
+            with (
+                patch(
+                    "sglang.srt.layers.layer_boundary.prepare.attn_tp_all_reduce",
+                    side_effect=lambda x, *a, **kw: x * 4,
+                ) as attn_sum,
+                patch(
+                    "sglang.srt.layers.layer_boundary.exit.sum_output",
+                    side_effect=lambda x, *a, **kw: x * 4,
+                ) as ffn_sum,
+            ):
+                handoff = attn.finish(self.output, batch)
+                torch.testing.assert_close(ffn.prepare(handoff, batch), mixed)
+                result = ffn.complete_now(self.output, batch)
+            self.assertEqual(calls, [True, False])
+            self.assertEqual(attn_sum.call_count, int(not accept))
+            self.assertEqual(ffn_sum.call_count, int(not accept))
+            torch.testing.assert_close(result, _combine(self.output * 4, ffn_residuals))
+            self.assertIsNone(state.normed)
+            self.assertIs(batch.residual_stream.residual, result)
+
     def test_reduced_ffn_output_still_writes_the_gated_residual_once(self):
         for already_reduced in (False, True):
             with self.subTest(already_reduced=already_reduced):

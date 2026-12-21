@@ -632,6 +632,26 @@ PYTHONPATH=python SGLANG_RING4_BIDIRECTIONAL=0 torchrun --standalone --nproc-per
 The benchmark simulates shared projection with a copy. Compare
 `full+shared` with `full` and confirm throughput separately on the model.
 
+### Ring4 with HC Combine (experimental)
+
+Set `SGLANG_ENABLE_RING4_ALL_REDUCE=1` and `SGLANG_RING4_FUSE_HC_COMBINE=1`
+on every rank before initialization and graph capture. The latter defaults
+to off. The Qwen4 FP16 SM70 target verify path supports 1–32 rows within
+the Ring4 byte cap, with four 2560-wide branches. Tagged packets and
+`SGLANG_SM70_HC_COMBINE_NORM=1` disable this fusion.
+
+Eligible attention and FFN sums round the reduced value to FP16 in registers
+and write the four updated residual streams directly. The kernel reuses HC
+Mix gate partials when present. Otherwise the existing split gate kernel
+runs before the collective. Full-batch fused MoE Down can hand its local
+partial to the FFN boundary for this operation. Split Down already completes
+both reductions, so only the attention side can fuse on those layers.
+
+Look for `ring4_all_reduce_hc_kernel` in a short trace. Compare cycle time,
+accepted tokens and throughput with the same CTA policy and direction.
+Startup tuning measures ordinary reductions and shares the selected geometry
+with HC. The widened stores may favor a different CTA count.
+
 ### Ring4 startup tuning (experimental)
 
 With `SGLANG_ENABLE_RING4_ALL_REDUCE=1`, set `SGLANG_RING4_AUTOTUNE=1` on all

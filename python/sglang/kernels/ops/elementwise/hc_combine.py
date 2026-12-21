@@ -40,6 +40,7 @@ def _jit_hc_combine_module(
         cuda_files=["elementwise/hc_combine.cuh"],
         cuda_wrappers=[
             ("hc_combine", f"HcCombineKernel<{args}>::run"),
+            ("gate", f"HcCombineSplitKernel<{args}>::gate"),
             ("hc_combine_split", f"HcCombineSplitKernel<{args}>::run"),
         ],
     )
@@ -133,3 +134,12 @@ def hc_combine_split(
     module = _jit_hc_combine_module(hc_count, hidden_size, residual.dtype)
     module.hc_combine_split(y, r, n, inject_weight, out, partials)
     return out.reshape(residual.shape)
+
+
+def _hc_gate_partials(normed: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Prepare the same FP32 partials as the Qwen4 split HC combine."""
+    partials = torch.empty(
+        (normed.shape[0], 8, 4), device=normed.device, dtype=torch.float32
+    )
+    _jit_hc_combine_module(4, 2560, normed.dtype).gate(normed, weight, partials)
+    return partials

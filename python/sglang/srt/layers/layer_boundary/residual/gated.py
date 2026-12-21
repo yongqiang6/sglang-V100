@@ -14,11 +14,14 @@
 """Gated-injection hyper-connection residual streams."""
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Callable, Optional
 
 import torch
 
+from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
 from sglang.srt.layers.layer_boundary.facts import residual_facts
+from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
 from sglang.srt.runtime_context import get_parallel
 
@@ -58,6 +61,8 @@ class GatedResidualState:
     # Produced by a stage's read and consumed by that same stage's write-back.
     normed: Optional[torch.Tensor] = None
     gate_partials: Optional[torch.Tensor] = None
+    # Optional producer sum + injection. A decline leaves state untouched.
+    fuse_sum: Optional[Callable] = None
 
     def _read(self, mix, residual, out_norm):
         if out_norm is not None:
@@ -204,6 +209,30 @@ class _FfnReadout:
 
     def __init__(self, state: GatedResidualState):
         self.state = state
+        if state.fuse_sum is not None:
+            self.completing_fusions = tuple(
+                ReadoutFusion(
+                    group,
+                    partial(self._sum_and_read, group),
+                    reads=True,
+                    accepts_update=self._accepts_attention,
+                )
+                for group in (SumGroup.ATTN_TP, SumGroup.TP)
+            )
+
+    def _accepts_attention(self, update):
+        return isinstance(update, _AttnUpdate) and update.state is self.state
+
+    def _sum_and_read(self, group, hidden, residual, batch, norm, *, update):
+        if norm is not None:
+            return None
+        state = self.state
+        combined = state.fuse_sum(
+            hidden, residual, state.normed, state.gate_partials, batch, group, True
+        )
+        if combined is not None:
+            return state._read(state.ffn_mix, combined, None)
+        return None
 
     def init_residual(self, hidden_states):
         return self.state.expand(hidden_states)
@@ -238,6 +267,17 @@ class _FfnUpdate:
 
     def __init__(self, state: GatedResidualState):
         self.state = state
+
+    def try_sum_and_update(self, hidden, residual, batch, group):
+        state = self.state
+        if state.fuse_sum is None:
+            return None
+        combined = state.fuse_sum(
+            hidden, residual, state.normed, state.gate_partials, batch, group, False
+        )
+        if combined is not None:
+            state.clear_coefficients()
+        return combined
 
     def update(self, hidden_states, residual):
         hidden_states = self.state.apply_ffn_combine(hidden_states, residual)
