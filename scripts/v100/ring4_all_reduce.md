@@ -62,6 +62,58 @@ python test/registered/kernels/ops/communication/test_custom_all_reduce.py \
   --num-gpu 4 -k ring4
 ```
 
+### Single-request Ring4 kernel comparison
+
+In the installed server environment, choose four idle GPUs in NVLink cycle order.
+Run from this checkout with a CUPTI-enabled PyTorch build.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,5,4 scripts/v100/bench_ring4_single.sh
+# To restrict the sweep to a measured 20 KiB input
+CUDA_VISIBLE_DEVICES=0,1,5,4 scripts/v100/bench_ring4_single.sh 20480
+```
+
+The default sweep assumes FP16 hidden size 2560 and tests 2 through 6 rows,
+starting and ending with 4 rows. The probe always repeats the first size.
+Pass the actual input sizes in bytes when known. The template only establishes
+the interval (8192, 32768] for this four-CTA register path.
+
+- `TIMING` measures 40 unprofiled replays per size as described above.
+- `KERNEL` measures 20 separate profiled replays of 101 reductions per rank.
+  This grouping matches the sample count only. Each rank must report 2020
+  matching kernels per shape. Compare its mean with 41.84 ms / 2020 = 20.71 us.
+  Traces and logs are in `/tmp/v100-custom-ar/`. A missing kernel count can
+  indicate that CUPTI did not capture individual graph nodes.
+
+The back-to-back test omits model compute and its rank arrival skew. Compare
+ranks individually. Reproducing a 10.7% share requires the full model trace
+and the same timing denominator.
+
+### Two-round payload bandwidth model
+
+Build with a toolkit supporting SM70. The two arguments below are example
+one-way peak GB/s per GPU for the slowest pair in each round. Replace them
+using the actual topology and link rates. Check PCI IDs against the benchmark
+output. P2P access alone does not prove NVLink routing.
+
+```bash
+nvcc -O3 -std=c++17 -arch=sm_70 scripts/v100/bench_ring4_bandwidth.cu -o /tmp/bench_ring4_bw
+/tmp/bench_ring4_bw --peak-only 50 25 20480
+nvidia-smi topo -m
+nvidia-smi nvlink -s
+CUDA_VISIBLE_DEVICES=0,1,5,4 /tmp/bench_ring4_bw 50 25
+```
+
+`PEAK` uses the supplied rates. `BULK_MODEL` uses the median of five
+slowest-direction measurements in each round, with all four GPUs pushing
+32 MiB buffers concurrently using SM stores. Logical pairs are 01/23 then
+03/12. Each round checks received data. Both estimates use
+`serial_payload_us = S / (1000 * B1) + 2S / (1000 * B2)` with S in bytes.
+Full duplex means the simultaneous receive does not double the send time.
+This models serialized rounds. CTAs may overlap rounds, and actual small
+reductions also incur startup, signaling, arithmetic and rank skew. Compare
+with the single-request probe above before drawing conclusions.
+
 ## Enable for serving
 
 Keep the original model, TP4, MTP and CUDA graph arguments. Add:
@@ -417,3 +469,66 @@ fixed/auto geometry, both protocols, cache on/off, all three pointer offsets,
 capacity arguments and initialization-time module preloading were checked.
 Python lint/formatting and registered-test validation passed. These checks do
 not execute CUDA or establish the auto-mode performance.
+
+## 四卡 V100 Ring4 后续优化计划（2026-12-21）
+
+目标是降低 Qwen3.8 Flash Next TP4、MTP4 的稳态输出延迟，优先恢复 C4/C6
+吞吐，同时保持 C1/C2 性能。以下 P0–P4 仅表示本节实验顺序。各项收益待实测。
+
+### 先定位回退与跨卡等待
+
+本轮反馈为 C1 150、C2 228、C4 366 tok/s，C4/C6 相对用户基线下降约 8%。
+当时 HC 双卡分片关闭，MoE Gate/up 配对、Down 分块和共享专家融合开启。
+这组结果不能用于评价 HC 邻居 IPC，也尚未确定回退由哪一项引起。
+
+1. 固定 Gate/up 配对开启，比较整批 Down、分块 Down、分块加共享专家融合。
+   固定请求回放、模型、缓存、预热、采样、投机参数和物理卡顺序。记录实际
+   verify 行数、图填充、每轮归约次数及字节数。若 48 层都命中分块路径，
+   预计每轮多 48 次归约。先用 trace 核实。
+2. 在同一 rank 组按层和调用序号配对，校准时间轴后比较四卡前驱结束、
+   Ring4 开始和结束时间。若早到卡等待明显，先分析最晚到达卡的前驱。
+   不把四卡耗时相加。双流路径按时间区间并集统计，并单列计算通信交集。
+3. 以整批 Down、HC 分片关闭为通信优化基线。保留现有寄存器缓存和优化同步，
+   设置 `SGLANG_RING4_NUM_BLOCKS=0`、`SGLANG_RING4_USE_TAGGED_PACKETS=0`。
+   历史 tagged 对照中总通信时间从 49.03 ms 增至 66.21 ms，暂不优先重试。
+
+### 消息尺寸与候选配置
+
+当前普通协议第一轮每卡发送 S 字节 FP16 数据，第二轮发送 2S 字节 FP32
+部分和。对 FP16 [M, 2560]，S = 5120 × M 字节。假设每请求验证 4 行且无
+额外填充，C1/C2/C4/C6 整批分别为 20/40/80/120 KiB。C4/C6 若命中
+Down 分块，FFN 侧每次归约分别为 40/60 KiB，Attention 侧仍按整批统计。
+
+下表以 CTA 数 × 每线程寄存器 tile 数表示。每个 CTA 有 128 个线程，每个
+tile 每线程 16 字节。现有寄存器特化支持 1、4 tiles，2、3 tiles 需新增。
+
+| 单次消息 | 当前自动配置 | 候选配置 |
+|---|---|---|
+| 5 KiB | 4 × 1 | 2 × 2、4 × 1 |
+| 20 KiB | 4 × 4 | 4 × 3、8 × 2 |
+| 40 KiB | 16 × 4 | 8 × 3、12 × 2、16 × 2 |
+| 60 KiB | 16 × 4 | 8 × 4、16 × 2 |
+| 80 KiB | 16 × 4 | 12 × 4、16 × 3 |
+| 120 KiB | 16 × 4 | 16 × 4 作为对照 |
+
+### 实验优先级
+
+| 优先级 | 方向 | 实现与验证重点 |
+|---|---|---|
+| P0 | CTA 与寄存器 tiles 调优 | 按表离线扫描，比较最慢 rank 延迟、寄存器溢出、有效带宽和端到端吞吐。根据实测结果确定分桶，各 rank 使用同一配置。不同 CTA 布局隔离工作区与计数器，图捕获前预热。 |
+| P1 | 双向 Ring4 | 将向量分成两组，分别按相反的邻居顺序执行两轮交换，让两组链路同时工作。保持每卡总发送量 3S。仅在链路等速且完全并行时，纯传输时间才可能减半。反向配对会改变部分元素的求和顺序，需验证舍入差异和接受长度。 |
+| P2 | Ring4 与 HC Combine 融合 | 先确认注入系数已就绪，在最终归约写回时执行 HC Combine，保留 FP16 舍入点。先测减少的读写、图节点和层延迟，再评估整行 RMSNorm 所需的跨 CTA 同步。 |
+| P3 | MoE Down 直接写邻居 IPC 缓冲区 | 在整批 Down 完成共享专家乘加后发送第一轮数据，后续 kernel 完成归约。每层 FFN 保留一次逻辑 AllReduce。验证发布顺序、双缓冲复用和迟到 rank，避免生产者 CTA 等待尚未调度的对端工作。 |
+| P4 | 第二轮 FP16 通信 | 独立实验开关，每卡发送量由 3S 降至 2S。验证中间溢出、抵消、非有限值、logits 和接受率，保留 FP32 默认路径。 |
+
+### 验收与回退
+
+- 用 `scripts/v100/check_custom_all_reduce.py` 测量 5120、20480、40960、
+  61440、81920、122880 字节，并覆盖分桶边界、交替图回放、奇数次调用和
+  人为延迟 rank。参考上文自动 CTA 测试命令。链路带宽测法见
+  [单流基准记录](ring4_single_benchmark_zh.md)。
+- 保持归约顺序的实验先验证逐位一致性。改变求和顺序或精度的实验单列误差、
+  模型输出质量和实际接受长度，不能仅凭通信微基准启用。
+- 关闭 profiler，逐项交替重复 A/B，记录各轮 cycle、实际提交 token 数、
+  总吞吐、TPOT、尾延迟和显存。收益须超过基线波动，且 C1/C2 无明显回退。
+  若未达标，恢复原配置并重新捕获图。通过后短采一次，确认收益来自目标路径。

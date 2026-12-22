@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
+import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -39,6 +41,7 @@ import traceback
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
+from statistics import median
 
 
 def positive_int(value: str) -> int:
@@ -65,6 +68,11 @@ def parse_args():
         type=positive_int,
         help="also time graph replays; reports worst-rank microseconds per collective",
     )
+    parser.add_argument(
+        "--profile-ring4-replays",
+        type=positive_int,
+        help="separately trace Ring4 <4,4,true> graph replays on each rank",
+    )
     parser.add_argument("--stage-timeout", type=positive_int, default=180)
     parser.add_argument("--log-dir", type=Path, default=Path("/tmp/v100-custom-ar"))
     parser.add_argument(
@@ -77,6 +85,10 @@ def parse_args():
         parser.error("each --bytes value must be a multiple of 16")
     if args.push_only and args.backend != "custom":
         parser.error("--push-only requires --backend custom")
+    if args.profile_ring4_replays and (
+        args.backend != "ring4" or any(not 8192 < n <= 32768 for n in args.bytes)
+    ):
+        parser.error("profiling requires --backend ring4 and 8192 < --bytes <= 32768")
     return args
 
 
@@ -121,6 +133,30 @@ class Probe:
         finally:
             timer.cancel()
         self.log(f"END {name}")
+
+
+def ring4_summary(trace, expected):
+    target = re.compile(r"ring4_all_reduce_kernel<4u?,\s*4u?,\s*true>")
+    with trace.open() as source:
+        events = json.load(source)["traceEvents"]
+    durations = sorted(
+        event["dur"]
+        for event in events
+        if event.get("cat") == "kernel"
+        and event.get("ph") == "X"
+        and target.search(event["name"])
+    )
+    if len(durations) != expected:
+        raise RuntimeError(
+            f"Expected {expected} Ring4 <4,4,true> kernels, got {len(durations)}. "
+            f"Check Ring4 config and CUPTI graph node tracing in {trace}"
+        )
+    total = sum(durations)
+    return (
+        f"calls={expected} total_ms={total / 1000:.3f} mean_us={total / expected:.3f} "
+        f"p50_us={median(durations):.3f} p95_us={durations[-1 - expected // 20]:.3f} "
+        f"max_us={durations[-1]:.3f}"
+    )
 
 
 def run(args, probe):
@@ -258,6 +294,8 @@ def run(args, probe):
                 if any(item != policy for item in policies):
                     raise RuntimeError("Custom-AR policy differs between ranks")
                 if not policy[0]:
+                    if args.profile_ring4_replays:
+                        raise RuntimeError(f"Ring4 ineligible for {nbytes} bytes")
                     probe.log(
                         "SKIP size is outside custom-AR policy (server uses NCCL)"
                     )
@@ -336,6 +374,22 @@ def run(args, probe):
                         f"TIMING backend={args.backend} bytes={nbytes} "
                         f"rank_us={timings} max_us={max(timings):.3f}"
                     )
+        if args.profile_ring4_replays:
+            with probe.stage(f"{label} ring4-profile"):
+                trace = probe.path.with_suffix(f".shape{index}.{nbytes}.json")
+                activity = torch.profiler.ProfilerActivity
+                with torch.profiler.profile(
+                    activities=[activity.CPU, activity.CUDA]
+                ) as profile:
+                    dist.barrier(group=group)
+                    for _ in range(args.profile_ring4_replays):
+                        graph.replay()
+                    stream.synchronize()
+                profile.export_chrome_trace(str(trace))
+                check(outputs)
+                summary = ring4_summary(trace, args.layers * args.profile_ring4_replays)
+                probe.log(f"KERNEL {label} {summary} trace={trace}")
+                dist.barrier(group=group)
         del graph, outputs, inputs
 
     with probe.stage("cleanup"):
